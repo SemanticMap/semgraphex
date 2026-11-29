@@ -134,3 +134,22 @@ def flat_dc_sbm_null(
                  "flat_blocks": blocks, "self_loops_allowed": True,
                  "parallel_edges_allowed": True, "edge_count": obj.edge_count,
                  "loops": int(np.count_nonzero(u == v))}
+
+
+def conditional_support_null(generator, *, seed, support, max_attempts=8):
+    """Condition an independent null generator by exact rejection.
+
+    Narrow windows can make the acceptance probability extremely small.
+    Return no sample at the bounded attempt limit, never an approximate null.
+    """
+    if max_attempts < 1:
+        raise ValueError("max_attempts must be positive")
+    rng = np.random.default_rng(seed)
+    for attempt in range(max_attempts):
+        candidate_seed = int(rng.integers(0, 2**31-1))
+        sample, diagnostic = generator(candidate_seed)
+        if support is None or support.accepts(sample):
+            return sample, {**diagnostic, "support_conditioned": support is not None,
+                            "support_attempts": attempt+1, "proposal_seed": candidate_seed}
+    return None, {"support_conditioned": True, "support_attempts": max_attempts,
+                  "status": "inconclusive", "reason": "no admissible independent null draw"}

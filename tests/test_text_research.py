@@ -269,7 +269,7 @@ def test_text_h1_runner_receives_complete_graph_and_grouped_split(corpus, tmp_pa
     seen = {}
 
     def fake_runner(graph, output, *, config, resume, group_keys,
-                    source_contract, fit_fn, flat_sampler):
+                    source_contract, fit_fn, flat_sampler, support=None):
         seen.update({"graph": graph, "groups": group_keys,
                      "source": source_contract, "resume": resume})
         return {"status": "inconclusive", "decision": {"status": "inconclusive"}}
