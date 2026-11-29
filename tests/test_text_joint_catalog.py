@@ -450,3 +450,19 @@ def test_colab_prepare_freezes_catalogue_and_launch_contract(runs,tmp_path,monke
     assert c.prepare(s)==plan
     with pytest.raises(ValueError,match="launch contract changed"):
         c.prepare({**s,"max_edges":999})
+
+
+def test_joint_colab_notebook_is_pinned_and_python_cells_compile():
+    import ast
+    from pathlib import Path
+    root=Path(__file__).resolve().parents[1]
+    path=root/"notebooks"/"23_text_joint_multiscale_t4_l4_colab.ipynb"
+    nb=json.loads(path.read_text())
+    assert nb["nbformat"]==4 and nb["metadata"]["accelerator"]=="GPU"
+    source="\n".join("".join(c["source"]) for c in nb["cells"] if c["cell_type"]=="code")
+    for cell in nb["cells"]:
+        if cell["cell_type"]=="code":
+            ast.parse("".join(cell["source"]))
+            assert cell["execution_count"] is None and cell["outputs"]==[]
+    assert 'SOURCE_REVISION = "1b1ddcdd154ee4908a931e132cac1c79b3cd70af"' in source
+    assert "semmap_haken.text_joint_colab" in source and "cuda_cosine_neighbors" in source
