@@ -17,6 +17,7 @@ from .text_corpus_catalog import open_verified_catalogue, verify_catalogue_sourc
 from .text_joint_views import _load_verified_graph
 from .hypothesis.runner import (H1Config, run_h1, _sha_bytes, _git_revision,
                                 _json_atomic, _available_memory_bytes, _available_cpus)
+from .hypothesis.splits import split_graph
 from .text_wishart_adapter import prepare_typed_wishart
 from .wishart_config import load_wishart_options, load_dictionary_options, load_colab_options
 from .wishart_hierarchy import run_wishart_hierarchy
@@ -72,6 +73,7 @@ def _run_verified_joint(db, catalogue, output, *, wishart_config, method, scope,
         "wishart_config_sha256": sha256(Path(wishart_config)) if wishart_config else None,
         "revision": revision,
         "weight_semantics": "directed unique assertion multiplicities for both methods",
+        "wishart_fit_scope": "same H1 training split" if method == "both" else "full graph",
     }
     path = output / "experiment.json"
     if resume:
@@ -134,18 +136,40 @@ def _run_verified_joint(db, catalogue, output, *, wishart_config, method, scope,
             if method in ("both", "wishart"):
                 target = root / "wishart"
                 if resume and (target / "COMPLETED").is_file():
-                    report["wishart"] = {"status": "complete", "output": str(target)}
+                    wi = root / "wishart_input.json"
+                    if not wi.is_file() or not (target / "hierarchy.json").is_file():
+                        raise ValueError("Completed Wishart run is missing input/report")
+                    report["wishart"] = {"status": "complete", "output": str(target),
+                                         "input": json.loads(wi.read_text())}
                 else:
                     # Explicit conservative estimate for CSR layers, copies and
                     # dictionary work; not an assurance against every OOM.
-                    estimate = max(250_000_000, 512*graph.edge_count + 4096*graph.vertex_count)
+                    # For a comparative run, fit Wishart on exactly the
+                    # same train split; never pass it the held-out H1 edges.
+                    wishart_graph = (split_graph(
+                        graph, seed=h1_config.seed, train_fraction=h1_config.train_fraction,
+                        validation_fraction=h1_config.validation_fraction).train
+                        if method == "both" else graph)
+                    wishart_identity = {
+                        "graph_sha256": _sha_bytes(wishart_graph),
+                        "fit_scope": contract["wishart_fit_scope"],
+                        "vertices": wishart_graph.vertex_count,
+                        "assertions": wishart_graph.edge_count,
+                        "source_graph_sha256": identity["graph_sha256"],
+                    }
+                    wi = root / "wishart_input.json"
+                    if wi.exists() and json.loads(wi.read_text()) != wishart_identity:
+                        raise ValueError("Wishart input identity mismatch")
+                    _json_atomic(wi, wishart_identity)
+                    estimate = max(250_000_000, 512*wishart_graph.edge_count +
+                                   4096*wishart_graph.vertex_count)
                     if estimate > _available_memory_bytes() * .5:
                         report["wishart"] = {"status": "skipped_ram", "estimated_bytes": estimate}
                         report["status"] = "processed"
                         reports.append(report)
                         _json_atomic(progress_path, {"completed": i+1, "total": len(tasks), "reports": reports})
                         continue
-                    prepared, layers = prepare_typed_wishart(graph)
+                    prepared, layers = prepare_typed_wishart(wishart_graph)
                     execution = load_colab_options(wishart_config)
                     execution = replace(execution, cpu_workers=min(execution.cpu_workers, _available_cpus()))
                     if device is not None:
@@ -155,11 +179,12 @@ def _run_verified_joint(db, catalogue, output, *, wishart_config, method, scope,
                         options=load_wishart_options(wishart_config),
                         dictionary_options=load_dictionary_options(wishart_config),
                         execution_options=execution, output_dir=target,
-                        checkpoint_input_hash=identity["graph_sha256"],
+                        checkpoint_input_hash=wishart_identity["graph_sha256"],
                         checkpoint_code_revision=revision,
                         resume=resume and target.is_dir() and any(target.iterdir()),
                     )
                     report["wishart"] = {"status": "complete", "output": str(target),
+                                         "input": wishart_identity,
                                          "summary": result.to_dict()}
             report["status"] = "processed"
         reports.append(report)

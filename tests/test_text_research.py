@@ -292,3 +292,27 @@ def test_h1_rejects_ineffective_position_shuffle_without_distance_window(corpus,
         run_text_h1(corpus, "main", tmp_path / "blocked",
                     projection="occurrence", position_shuffle_seed=42)
     assert not (tmp_path / "blocked").exists()
+
+
+def test_reconstructed_export_ignores_archival_prefix(corpus, tmp_path):
+    from semmap_haken.text_export import export_prepared
+    from semmap_haken.graph_build import load_prepared_graph
+    result = export_prepared(corpus, "main", tmp_path/"complete-export")
+    assert result["source_graph_complete"] is False
+    assert result["research_graph_complete"] is True
+    graph = load_prepared_graph(tmp_path/"complete-export")
+    assert sum(row["occurrence_pair_count"] for row in graph.selected_edges) == 6
+    with pytest.raises(ValueError, match="max_expanded_edges"):
+        export_prepared(corpus, "main", tmp_path/"refused-export", max_expanded_edges=3)
+
+
+def test_occurrence_support_tracks_shuffled_positions(corpus):
+    for seed in (None, 42):
+        obj = load_typed_text_graph(corpus, "main", projection="occurrence",
+                                    max_distance_chars=4, position_shuffle_seed=seed)
+        assert obj.observation_support.accepts(obj.graph)
+        s = obj.observation_support
+        assert s.allow_self is False
+        for u in range(obj.graph.vertex_count):
+            for v in s.candidate_pool(u):
+                assert u != v and abs(s.positions[u]-s.positions[int(v)]) <= 4

@@ -168,3 +168,84 @@ def test_global_typed_graph_preserves_unique_assertions_and_isolates(runs, tmp_p
     assert sorted(graph.weight.tolist()) == [1., 1.4, 2., 3.]
     with pytest.raises(ValueError, match="exceeds budget"):
         load_corpus_typed_graph(out, max_edges=3)
+
+
+def test_catalogue_reopen_rejects_changed_research_input(runs, tmp_path):
+    from semmap_haken.text_joint_views import load_corpus_typed_graph
+    out = tmp_path / "verified.duckdb"
+    build_catalogue(runs, out)
+    assert load_corpus_typed_graph(out).edge_count == 4
+    next(runs[0].glob("documents/*/occurrences.parquet")).write_bytes(b"corrupted")
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        load_corpus_typed_graph(out)
+
+
+def test_global_observation_support_and_local_input(runs, tmp_path):
+    from semmap_haken.text_joint_views import load_corpus_research_input
+    out = tmp_path / "support.duckdb"
+    build_catalogue(runs, out)
+    item = load_corpus_research_input(out)
+    g = item.graph
+    cat = g.node_ids.index("/c/en/cat")
+    dog = g.node_ids.index("/c/en/dog")
+    animal = g.node_ids.index("/c/en/animal")
+    assert set(item.support.candidate_pool(cat)) == {cat, animal}
+    assert dog not in item.support.candidate_pool(cat)
+    assert item.support.accepts(g)
+    with duckdb.connect(str(out), read_only=True) as db:
+        doc = db.execute("SELECT document_key FROM documents_all WHERE doc_id='two'").fetchone()[0]
+    local = load_corpus_research_input(out, document_key=doc)
+    assert local.graph.node_ids == ("/c/en/dog",)
+    assert local.graph.edge_count == 0
+
+
+def test_direct_wishart_layers_preserve_multiplicity(runs, tmp_path):
+    from semmap_haken.text_joint_views import load_corpus_research_input
+    from semmap_haken.text_wishart_adapter import prepare_typed_wishart
+    out = tmp_path / "typed-layers.duckdb"
+    build_catalogue(runs, out)
+    g = load_corpus_research_input(out).graph
+    prepared, layers = prepare_typed_wishart(g)
+    cat, animal = [g.node_ids.index("/c/en/" + n) for n in ("cat", "animal")]
+    assert prepared.node_ids == g.node_ids
+    assert prepared.selected_edges == ()
+    assert layers["IsA"][cat, animal] == 2
+    assert layers["IsA"][animal, cat] == 0
+    assert prepared.adjacency[cat, cat] == 1
+    assert prepared.adjacency.sum() == g.edge_count
+    assert sum(layer.sum() for layer in layers.values()) == g.edge_count
+
+
+def test_joint_actual_wishart_and_resume(runs, tmp_path, monkeypatch):
+    from semmap_haken import text_joint_experiment as experiment
+    out = tmp_path / "joint-analysis.duckdb"
+    build_catalogue(runs, out)
+    config = tmp_path / "wishart.yaml"
+    config.write_text("""
+wishart:
+  metric: typed_wl
+  max_levels: 1
+  min_graph_nodes: 4
+  slow_modes: 2
+  mfpt_pairs: 1
+  mfpt_walks_per_pair: 1
+  mfpt_max_steps: 5
+  betweenness_samples: 1
+  clustering_samples: 1
+  distance_samples: 1
+colab:
+  device: cpu
+  cpu_workers: 1
+""")
+    monkeypatch.setattr(experiment, "_available_memory_bytes", lambda: 4_000_000_000)
+    dest = tmp_path / "joint-analysis"
+    result = experiment.run_joint(out, dest, method="wishart", wishart_config=config,
+                                  device="cpu")
+    assert result["tasks"][0]["wishart"]["status"] == "complete"
+    assert (dest / "global" / "wishart" / "hierarchy.json").exists()
+    assert (dest / "COMPLETED").exists()
+    assert experiment.run_joint(out, dest, method="wishart", wishart_config=config,
+                                device="cpu", resume=True) == result
+    skipped = experiment.run_joint(out, tmp_path / "skip", method="wishart",
+                                   wishart_config=config, max_edges=1)
+    assert skipped["tasks"][0]["status"] == "skipped_budget"

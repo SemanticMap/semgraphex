@@ -112,3 +112,50 @@ def test_resource_budget_respects_cpu_and_ram_even_with_explicit_workers(monkeyp
     monkeypatch.setattr(runner, "_available_memory_bytes", lambda: 20_000_000_000)
     assert runner._worker_budget("auto", vertices=100, edges=200, tasks=50) == (8, 1)
     assert runner._worker_budget(2, vertices=100, edges=200, tasks=50) == (2, 4)
+
+
+def test_resource_budget_rejects_even_one_fit_if_ram_is_insufficient(monkeypatch):
+    from semmap_haken.hypothesis import runner
+    monkeypatch.setattr(runner, "_available_memory_bytes", lambda: 100_000_000)
+    with pytest.raises(MemoryError, match="Insufficient RAM"):
+        runner._worker_budget(1, vertices=100, edges=100, tasks=3)
+
+
+def test_supported_verdict_requires_restart_stability(tmp_path, monkeypatch):
+    from semmap_haken.hypothesis import runner
+    g = fixture_graph()
+    def fake_fit(graph, *, kind, seed, threads):
+        return {"kind": kind, "seed": seed, "mdl_bits": 100.,
+                "partitions": [[i % 3 for i in range(graph.vertex_count)]],
+                "blocks_by_level": [3]}
+    monkeypatch.setattr(runner, "h1_verdict", lambda **kwargs: {"status": "supported"})
+    result = run_h1(g, tmp_path/"unstable", config=H1Config(
+        restarts=1, null_replicates=0, bootstrap_repetitions=20, workers=1),
+        fit_fn=fake_fit)
+    assert result["status"] == "inconclusive"
+    assert result["decision"]["reason"] == "insufficient restart stability"
+
+
+def test_runner_never_reports_pvalue_for_exhausted_support(tmp_path, monkeypatch):
+    from semmap_haken.hypothesis import runner
+    from semmap_haken.hypothesis.observation import ObservationSupport
+    from dataclasses import replace
+    g = fixture_graph()
+    support = ObservationSupport(tuple(True for _ in g.node_ids), allow_self=False)
+    def invalid_null(graph, *, seed):
+        return replace(graph, target=graph.source.copy()), {"seed": seed}
+    monkeypatch.setattr(runner, "stub_matching_null", invalid_null)
+    def invalid_flat(graph, partition, *, seed):
+        return invalid_null(graph, seed=seed)
+    def fake_fit(graph, *, kind, seed, threads):
+        return {"kind": kind, "seed": seed, "mdl_bits": 10.,
+                "partitions": [[i%3 for i in range(graph.vertex_count)]],
+                "blocks_by_level": [3]}
+    report = run_h1(g, tmp_path/"conditioned", config=H1Config(
+        restarts=1, null_replicates=1, workers=1, bootstrap_repetitions=20,
+        support_null_attempts=1), fit_fn=fake_fit, flat_sampler=invalid_flat,
+        support=support)
+    assert report["status"] == "inconclusive"
+    assert report["fit_counts"]["null"] == 0
+    assert all(v["significance"] is None and v["support_failure"]
+               for v in report["nulls"].values())
