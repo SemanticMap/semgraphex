@@ -15,8 +15,9 @@ import json
 import math
 import os
 from pathlib import Path
+import tempfile
 
-from .text_corpus import sha256
+from .text_corpus import sha256, _literal
 from .text_corpus_catalog import open_verified_catalogue, verify_catalogue_sources
 from .text_joint_views import _load_verified_graph, CorpusGraphInput
 from .text_independent_graph import _load_verified_text_graph
@@ -81,7 +82,8 @@ def run_joint(catalogue,output,*,wishart_config=None,method="both",scope="global
               max_vertices=100_000,max_edges=1_000_000,h1_config=None,device=None,
               resume=False,checkpoint_hook=None,min_shared=10,selfsim_nulls=0,
               diagnostics_max_vertices=20_000,diagnostics_max_edges=200_000,
-              max_comparisons=1000,compare_all_documents=False):
+              max_comparisons=1000,compare_all_documents=False,
+              sql_threads=4,sql_memory_limit="2GB"):
     if method not in ("both","wishart","nsbm") or scope not in ("global","documents","both"):
         raise ValueError("Invalid method or scope")
     if network not in ("conceptnet","text","both"):
@@ -104,12 +106,20 @@ def run_joint(catalogue,output,*,wishart_config=None,method="both",scope="global
             min(max_vertices,max_edges,max_candidate_pairs,
                 diagnostics_max_vertices,diagnostics_max_edges)<1):
         raise ValueError("Invalid experiment budgets")
+    if type(sql_threads) is not int or sql_threads<1 or not sql_memory_limit:
+        raise ValueError("Invalid SQL resource budget")
     h1_config=h1_config or H1Config(restarts=2,null_replicates=0)
     catalogue=Path(catalogue).resolve(strict=True)
     output=Path(output).resolve()
     if catalogue.is_relative_to(output):
         raise ValueError("Catalogue must be outside research output")
-    with open_verified_catalogue(catalogue) as db:
+    # Read-only catalogue settings are connection-local, not inherited from
+    # catalogue construction. Keep temporary lexical aggregation on local
+    # scratch and close DuckDB before deleting its spill directory.
+    with tempfile.TemporaryDirectory(prefix="semmap-joint-sql-") as scratch, open_verified_catalogue(catalogue) as db:
+        db.execute(f"SET threads={min(sql_threads,_available_cpus())}")
+        db.execute("SET memory_limit="+_literal(sql_memory_limit))
+        db.execute("SET temp_directory="+_literal(scratch))
         if any(output.is_relative_to(Path(r[0])) for r in db.execute("SELECT root FROM runs").fetchall()):
             raise ValueError("Research output must be outside source corpora")
         output.parent.mkdir(parents=True,exist_ok=True)
@@ -131,6 +141,7 @@ def run_joint(catalogue,output,*,wishart_config=None,method="both",scope="global
                       "global_document_keys":cohort,"tasks":tasks,
                       "max_vertices":max_vertices,"max_edges":max_edges,
                       "max_candidate_pairs":max_candidate_pairs,"h1_config":asdict(h1_config),
+                      "sql_resources":{"threads":sql_threads,"memory_limit":sql_memory_limit},
                       "device":device,"wishart_config_sha256":sha256(Path(wishart_config)) if wishart_config else None,
                       "revision":_git_revision(),
                       "weight_semantics":"unit typed assertion/pair presence; lexical frequencies not modelled",
@@ -388,6 +399,8 @@ def main(argv=None):
     p.add_argument("--sample-p",action="append",type=float,default=[])
     p.add_argument("--sample-seed",action="append",type=int)
     p.add_argument("--max-candidate-pairs",type=int,default=50_000_000)
+    p.add_argument("--sql-threads",type=int,default=4)
+    p.add_argument("--sql-memory-limit",default="2GB")
     p.add_argument("--max-vertices",type=int,default=100_000)
     p.add_argument("--max-edges",type=int,default=1_000_000)
     p.add_argument("--restarts",type=int,default=2)
@@ -413,7 +426,8 @@ def main(argv=None):
                                    min_restart_ari=a.min_restart_ari,support_null_attempts=a.support_null_attempts),
                 device=a.device,resume=a.resume,min_shared=a.min_shared,selfsim_nulls=a.selfsim_nulls,
                 diagnostics_max_vertices=a.diagnostics_max_vertices,diagnostics_max_edges=a.diagnostics_max_edges,
-                max_comparisons=a.max_comparisons,compare_all_documents=a.compare_all_documents)
+                max_comparisons=a.max_comparisons,compare_all_documents=a.compare_all_documents,
+                sql_threads=a.sql_threads,sql_memory_limit=a.sql_memory_limit)
     if a.drive_run_dir is not None:
         from .text_joint_drive import run_joint_drive
         result=run_joint_drive(a.catalogue,a.output,drive_run_dir=a.drive_run_dir,**kwargs)

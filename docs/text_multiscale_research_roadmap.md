@@ -3,8 +3,10 @@
 > **P1 slice 1 implemented in follow-on PR #28 (not the whole P1):** optional
 > group-key train/val/test split in the existing H1 runner; a source-aware
 > RESUME contract; an observed/shuffled text-distance control; and a thin
-> `semmap_haken.text_h1` CLI. Independent text-only edge extraction,
-> cross-corpus validation, and the full P1 null experiment remain open.
+> `semmap_haken.text_h1` CLI. The subsequent joint catalogue branch adds independent lexical networks,
+> disjoint cohort comparison, Drive snapshots and bounded P2 scale
+> diagnostics (see [text_joint_catalog.md](text_joint_catalog.md)). The full
+> confirmatory null experiment and held-out-document link prediction remain open.
 
 First bounded text/ConceptNet H1 run after completing the P0 audit:
 
@@ -182,3 +184,23 @@ hierarchy_validation,projection,selfsim_metrics}.py`,
 `text_corpus.py`, `text_chunk_graph.py` and DuckDB/Parquet.
 No new remote DB, service framework or copy of the H1 pipeline.
 No changes to existing Colab experiment outputs or input data.
+
+
+## Implementation update: PR #29, P1.3 / P1.4 / P2 comparison slice
+
+- P1.3: independent lexical token-window graph, per-document and global
+  cohorts, position permutation, exact pair conservation, no ConceptNet
+  edge filtering. Syntactic dependencies and held-out-document prediction
+  remain separate tasks.
+- P1.4: checksum-verified content-addressed Drive snapshots, recoverable
+  catalogue and per-task results, checkpoint boundaries for both fitters.
+  No automatic pruning of old snapshot blobs.
+- P2 comparison: original-vertex ARI/VI with coverage and block-count
+  scale matching; observed, shuffled, window and p-sampled refits;
+  separate sparse motif, finite-kernel and linear dynamics channels plus
+  conditional degree-bin partition permutations. This is not a completed
+  exposure-adjusted W model or a confirmation of the central hypothesis.
+
+See [text_joint_catalog.md](text_joint_catalog.md) for executable parameters,
+output contracts, resource guards and limitations. The real text corpus
+benchmark and the full independent/confirmatory analysis are still pending.
