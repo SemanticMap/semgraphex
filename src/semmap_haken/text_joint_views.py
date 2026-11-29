@@ -206,3 +206,55 @@ def catalogue_summary(db):
     out["source_verification"] = "SHA256 of occurrences and assertions; edge archives not scanned"
     out["interpretation"] = "Corpus-conditioned ConceptNet projection, not independent text-extracted semantics"
     return out
+
+
+def load_corpus_typed_graph(catalogue, *, max_vertices=100_000, max_edges=1_000_000):
+    """Bounded global graph for existing H1/nSBM: one edge per unique assertion.
+
+    Document support and occurrence multiplicity remain separately accessible
+    in corpus_assertions / corpus_concept_graph. Do not silently duplicate
+    assertions or reinterpret support as independently observed links.
+    The existing H1 runner groups reciprocal and parallel concept edges.
+    """
+    import duckdb
+    import numpy as np
+    from .hypothesis.graph import TypedGraph
+    if any(type(x) is not int or x < 1 for x in (max_vertices, max_edges)):
+        raise ValueError("Positive integer vertex/edge budgets required")
+    with duckdb.connect(str(catalogue), read_only=True) as db:
+        if db.execute("SELECT schema_version FROM catalogue_metadata").fetchone() != (1,):
+            raise ValueError("Unsupported joint catalogue schema")
+        n = db.execute("SELECT count(*) FROM corpus_concepts").fetchone()[0]
+        m = db.execute("SELECT count(*) FROM corpus_assertions").fetchone()[0]
+        if n > max_vertices or m > max_edges:
+            raise ValueError(f"Global graph exceeds budget: vertices={n}, edges={m}; "
+                             "no silent clipping")
+        nodes = tuple(x[0] for x in db.execute(
+            "SELECT concept_uri FROM corpus_concepts ORDER BY node_id").fetchall())
+        relations = tuple(x[0] for x in db.execute(
+            "SELECT DISTINCT relation_uri FROM corpus_assertions ORDER BY relation_uri"
+        ).fetchall())
+        relation_id = {r: i for i, r in enumerate(relations)}
+        source = np.empty(m, dtype=np.int64)
+        target = np.empty(m, dtype=np.int64)
+        relation = np.empty(m, dtype=np.int32)
+        weight = np.empty(m, dtype=np.float64)
+        assertion_ids = []
+        cursor = db.execute("""
+            SELECT s.node_id, t.node_id, a.relation_uri, a.conceptnet_weight, a.assertion_id
+            FROM corpus_assertions a
+            JOIN corpus_concepts s ON a.source_concept=s.concept_uri
+            JOIN corpus_concepts t ON a.target_concept=t.concept_uri
+            ORDER BY a.assertion_id
+        """)
+        offset = 0
+        while batch := cursor.fetchmany(8192):
+            for src, dst, rel, w, aid in batch:
+                source[offset], target[offset] = src, dst
+                relation[offset], weight[offset] = relation_id[rel], w
+                assertion_ids.append(aid)
+                offset += 1
+        if offset != m:
+            raise ValueError("Global graph count changed")
+        return TypedGraph(nodes, relations, source, target, relation, weight,
+                          tuple(assertion_ids))
