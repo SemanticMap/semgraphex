@@ -219,7 +219,7 @@ class CorpusGraphInput:
     source_contract: dict
 
 
-def load_corpus_research_input(catalogue, *, document_key=None,
+def load_corpus_research_input(catalogue, *, document_key=None, corpus_document_keys=(),
                                max_vertices=100_000, max_edges=1_000_000):
     """Public research loader; verifies external sources before reading."""
     from .text_corpus_catalog import open_verified_catalogue
@@ -227,10 +227,11 @@ def load_corpus_research_input(catalogue, *, document_key=None,
     with open_verified_catalogue(catalogue) as db:
         return _load_verified_graph(db, sha256(Path(catalogue)),
                                     document_key=document_key,
+                                    corpus_document_keys=corpus_document_keys,
                                     max_vertices=max_vertices, max_edges=max_edges)
 
 
-def _load_verified_graph(db, catalogue_sha256, *, document_key=None,
+def _load_verified_graph(db, catalogue_sha256, *, document_key=None, corpus_document_keys=(),
                          max_vertices=100_000, max_edges=1_000_000):
     """Read from an already verified, read-only catalogue session."""
     import numpy as np
@@ -238,7 +239,19 @@ def _load_verified_graph(db, catalogue_sha256, *, document_key=None,
     from .hypothesis.observation import ObservationSupport
     if any(type(x) is not int or x < 1 for x in (max_vertices, max_edges)):
         raise ValueError("Positive integer vertex/edge budgets required")
-    if document_key is None:
+    if document_key is not None and corpus_document_keys:
+        raise ValueError("Specify one document or a corpus cohort")
+    if document_key is None and corpus_document_keys:
+        docs = sorted(set(corpus_document_keys))
+        all_docs = {x[0] for x in db.execute("SELECT document_key FROM documents_all").fetchall()}
+        if not set(docs) <= all_docs:
+            raise ValueError("Unknown selected corpus document_key")
+        where = " WHERE document_key IN (" + ",".join(_literal(d) for d in docs) + ")"
+        nodes_sql = "SELECT DISTINCT concept_uri FROM document_concepts" + where
+        edges_sql = ("SELECT DISTINCT assertion_id, source_concept, target_concept, relation_uri, "
+                     "conceptnet_weight FROM document_assertions" + where)
+        presence_sql = "SELECT document_key, concept_uri FROM document_concepts" + where
+    elif document_key is None:
         nodes_sql = "SELECT concept_uri FROM corpus_concepts"
         edges_sql = "SELECT assertion_id, source_concept, target_concept, relation_uri, conceptnet_weight FROM corpus_assertions"
         presence_sql = "SELECT document_key, concept_uri FROM document_concepts"
@@ -298,6 +311,7 @@ def _load_verified_graph(db, catalogue_sha256, *, document_key=None,
     contract = {
         "catalogue_sha256": catalogue_sha256,
         "document_key": document_key,
+        "document_keys": docs,
         "projection": "unique ConceptNet assertions",
         "observation_support_sha256": support.fingerprint(),
         "weights_modelled_by_h1": False,
