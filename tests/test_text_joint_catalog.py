@@ -154,3 +154,17 @@ def test_no_cross_document_edges_when_endpoints_only_in_different_docs(database,
     with duckdb.connect(str(out), read_only=True) as db:
         assert db.execute("SELECT count(*) FROM corpus_concept_graph "
                           "WHERE source_concept<>target_concept").fetchone()[0] == 0
+
+
+def test_global_typed_graph_preserves_unique_assertions_and_isolates(runs, tmp_path):
+    from semmap_haken.text_joint_views import load_corpus_typed_graph
+    out = tmp_path / "typed.duckdb"
+    build_catalogue(runs, out)
+    graph = load_corpus_typed_graph(out, max_vertices=3, max_edges=4)
+    assert graph.vertex_count == 3
+    assert graph.edge_count == 4
+    assert len(set(graph.assertion_ids)) == 4
+    assert "/c/en/dog" in graph.node_ids
+    assert sorted(graph.weight.tolist()) == [1., 1.4, 2., 3.]
+    with pytest.raises(ValueError, match="exceeds budget"):
+        load_corpus_typed_graph(out, max_edges=3)
