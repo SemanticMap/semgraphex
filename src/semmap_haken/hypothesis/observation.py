@@ -49,6 +49,10 @@ class ObservationSupport:
             indices = indices[np.argsort(self._positions[indices], kind="stable")]
         return indices
 
+    @cached_property
+    def _ordered_positions(self):
+        return None if self._positions is None else self._positions[self._ordered]
+
     def fingerprint(self):
         return hashlib.sha256(json.dumps([
             self.eligible, self.positions, self.max_distance,
@@ -74,7 +78,7 @@ class ObservationSupport:
         indices = self._ordered
         if self.max_distance is not None:
             p = self._positions[source]
-            ordered_positions = self._positions[indices]
+            ordered_positions = self._ordered_positions
             start = np.searchsorted(ordered_positions, p-self.max_distance, side="left")
             stop = np.searchsorted(ordered_positions, p+self.max_distance, side="right")
             indices = indices[start:stop]
