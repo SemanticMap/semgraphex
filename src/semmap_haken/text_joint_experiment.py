@@ -9,12 +9,14 @@ import argparse
 from dataclasses import asdict, replace
 import hashlib
 import json
+import os
 from pathlib import Path
 
 from .text_corpus import sha256
-from .text_corpus_catalog import open_verified_catalogue
-from .text_joint_views import load_corpus_research_input
-from .hypothesis.runner import H1Config, run_h1, _sha_bytes, _git_revision, _json_atomic
+from .text_corpus_catalog import open_verified_catalogue, verify_catalogue_sources
+from .text_joint_views import _load_verified_graph
+from .hypothesis.runner import (H1Config, run_h1, _sha_bytes, _git_revision,
+                                _json_atomic, _available_memory_bytes, _available_cpus)
 from .text_wishart_adapter import prepare_typed_wishart
 from .wishart_config import load_wishart_options, load_dictionary_options, load_colab_options
 from .wishart_hierarchy import run_wishart_hierarchy
@@ -33,9 +35,27 @@ def run_joint(catalogue, output, *, wishart_config=None, method="both",
     catalogue = Path(catalogue).resolve(strict=True)
     output = Path(output).resolve()
     with open_verified_catalogue(catalogue) as db:
-        keys = [x[0] for x in db.execute(
-            "SELECT document_key FROM documents_all ORDER BY document_key"
-        ).fetchall()]
+        if any(output.is_relative_to(Path(r[0])) for r in db.execute("SELECT root FROM runs").fetchall()):
+            raise ValueError("Research output must be outside source corpora")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        lock = output.with_name(output.name + ".joint.lock")
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.close(fd)
+        try:
+            return _run_verified_joint(
+                db, catalogue, output, wishart_config=wishart_config,
+                method=method, scope=scope, document_keys=document_keys,
+                max_vertices=max_vertices, max_edges=max_edges,
+                h1_config=h1_config, device=device, resume=resume)
+        finally:
+            lock.unlink(missing_ok=True)
+
+
+def _run_verified_joint(db, catalogue, output, *, wishart_config, method, scope,
+                        document_keys, max_vertices, max_edges, h1_config, device, resume):
+    keys = [x[0] for x in db.execute(
+        "SELECT document_key FROM documents_all ORDER BY document_key"
+    ).fetchall()]
     if document_keys:
         if not set(document_keys) <= set(keys):
             raise ValueError("Unknown selected document_key")
@@ -62,6 +82,8 @@ def run_joint(catalogue, output, *, wishart_config=None, method="both",
             raise FileExistsError(output)
         output.mkdir(parents=True, exist_ok=True)
         _json_atomic(path, contract)
+    if resume and (output / "COMPLETED").is_file() and (output / "report.json").is_file():
+        return json.loads((output / "report.json").read_text())
     progress_path = output / "progress.json"
     reports = []
     for i, key in enumerate(tasks):
@@ -71,8 +93,8 @@ def run_joint(catalogue, output, *, wishart_config=None, method="both",
         report = {"document_key": key, "task": task_id}
         print(f"[joint] {i+1}/{len(tasks)} {task_id}", flush=True)
         try:
-            item = load_corpus_research_input(catalogue, document_key=key,
-                                             max_vertices=max_vertices, max_edges=max_edges)
+            item = _load_verified_graph(db, contract["catalogue_sha256"], document_key=key,
+                                        max_vertices=max_vertices, max_edges=max_edges)
         except ValueError as exc:
             # Oversize is a recorded skip. Integrity and other failures are fatal.
             if "exceeds budget:" not in str(exc):
@@ -114,8 +136,18 @@ def run_joint(catalogue, output, *, wishart_config=None, method="both",
                 if resume and (target / "COMPLETED").is_file():
                     report["wishart"] = {"status": "complete", "output": str(target)}
                 else:
+                    # Explicit conservative estimate for CSR layers, copies and
+                    # dictionary work; not an assurance against every OOM.
+                    estimate = max(250_000_000, 512*graph.edge_count + 4096*graph.vertex_count)
+                    if estimate > _available_memory_bytes() * .5:
+                        report["wishart"] = {"status": "skipped_ram", "estimated_bytes": estimate}
+                        report["status"] = "processed"
+                        reports.append(report)
+                        _json_atomic(progress_path, {"completed": i+1, "total": len(tasks), "reports": reports})
+                        continue
                     prepared, layers = prepare_typed_wishart(graph)
                     execution = load_colab_options(wishart_config)
+                    execution = replace(execution, cpu_workers=min(execution.cpu_workers, _available_cpus()))
                     if device is not None:
                         execution = replace(execution, device=device)
                     result = run_wishart_hierarchy(
@@ -132,8 +164,14 @@ def run_joint(catalogue, output, *, wishart_config=None, method="both",
             report["status"] = "processed"
         reports.append(report)
         _json_atomic(progress_path, {"completed": i+1, "total": len(tasks), "reports": reports})
-    _json_atomic(output / "report.json", {"tasks": reports, "contract": contract})
-    return {"tasks": reports, "contract": contract}
+    # Revalidate once more, rather than re-hashing all Parquet per document.
+    verify_catalogue_sources(db)
+    if sha256(catalogue) != contract["catalogue_sha256"]:
+        raise ValueError("Catalogue changed during experiment")
+    result = {"tasks": reports, "contract": contract}
+    _json_atomic(output / "report.json", result)
+    (output / "COMPLETED").write_text("complete\n")
+    return result
 
 
 def main(argv=None):
@@ -149,6 +187,8 @@ def main(argv=None):
     p.add_argument("--restarts", type=int, default=2)
     p.add_argument("--nulls", type=int, default=0)
     p.add_argument("--workers", type=int, default=1)
+    p.add_argument("--min-restart-ari", type=float, default=.5)
+    p.add_argument("--support-null-attempts", type=int, default=8)
     p.add_argument("--device", choices=("auto", "cpu", "cuda"))
     p.add_argument("--resume", action="store_true")
     args = p.parse_args(argv)
@@ -156,7 +196,9 @@ def main(argv=None):
                        method=args.method, scope=args.scope, document_keys=args.document_key,
                        max_vertices=args.max_vertices, max_edges=args.max_edges,
                        h1_config=H1Config(restarts=args.restarts, null_replicates=args.nulls,
-                                          workers=args.workers),
+                                          workers=args.workers,
+                                          min_restart_ari=args.min_restart_ari,
+                                          support_null_attempts=args.support_null_attempts),
                        device=args.device, resume=args.resume)
     print(json.dumps({"tasks": len(result["tasks"]), "output": str(args.output)}, ensure_ascii=False))
 

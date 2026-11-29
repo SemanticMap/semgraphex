@@ -221,7 +221,10 @@ def verify_catalogue_sources(db):
     for path, digest in db.execute(
         "SELECT path, sha256 FROM parquet_files WHERE verified_research_source ORDER BY path"
     ).fetchall():
-        if sha256(Path(path)) != digest:
+        source = Path(path)
+        if not (source.parent / "COMPLETED").is_file():
+            raise ValueError(f"Catalogue document is no longer published: {source.parent}")
+        if sha256(source) != digest:
             raise ValueError(f"Catalogue research source checksum mismatch: {path}")
 
 

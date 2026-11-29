@@ -96,13 +96,12 @@ def _negative_candidates(
                 if len(selected) == needed:
                     break
     if len(selected) < needed:
-        # Fallback supports near-complete neighborhoods without unbounded loops.
-        for k in range(vertex_count):
-            if k not in forbidden and k not in seen:
-                selected.append(k)
-                seen.add(k)
-                if len(selected) == needed:
-                    break
+        # Uniform fallback for dense neighborhoods, never a low-ID prefix.
+        remaining = np.fromiter((k for k in range(vertex_count)
+                                 if k not in forbidden and k not in seen),
+                                dtype=np.int64)
+        selected.extend(map(int, rng.choice(remaining, size=needed-len(selected),
+                                           replace=False)))
     return np.asarray(selected, dtype=np.int64)
 
 

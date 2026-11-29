@@ -120,6 +120,12 @@ def flat_dc_sbm_null(
             directed=True, micro_degs=True, micro_ers=True,
         )
         ends = np.asarray(sampled.get_edges(), dtype=np.int64)[:, :2]
+        observed_pairs = sparse.coo_matrix(
+            (np.ones(len(ends), dtype=np.int64),
+             (block[ends[:, 0]], block[ends[:, 1]])), shape=(blocks, blocks)
+        ).tocsr()
+        if (observed_pairs != pair_counts).nnz:
+            raise AssertionError("flat DC-SBM generator changed relation-specific block counts")
         sources.append(ends[:, 0])
         targets.append(ends[:, 1])
         relations.append(np.full(len(ends), r, dtype=np.int32))
