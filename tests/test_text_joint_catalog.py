@@ -402,3 +402,51 @@ colab:
     restored=run_joint_drive(catalogue,dest,drive_run_dir=drive,resume=True,**options)
     assert restored==result
     assert catalogue.is_file() and (dest/"COMPLETED").is_file()
+
+
+def test_colab_compact_stage_skips_huge_edge_archives(runs,tmp_path):
+    from semmap_haken.text_joint_colab import stage_compact_corpora
+    roots,identity=stage_compact_corpora(runs,tmp_path/"stage",workers=2,reserve_bytes=0)
+    assert len(roots)==len(identity)==2
+    for root in roots:
+        assert (root/"COMPLETED").is_file()
+        assert list(root.glob("documents/*/occurrences.parquet"))
+        assert not list(root.glob("documents/*/edges*.parquet"))
+        assert not list(root.glob("documents/*/concept_edges.parquet"))
+    # Mirrors are directly usable by the catalogue.
+    out=tmp_path/"staged.duckdb"
+    assert build_catalogue(roots,out)["full_occurrence_edges"]==14
+    assert stage_compact_corpora(runs,tmp_path/"stage",workers=2,reserve_bytes=0)[0]==roots
+
+
+def test_colab_resources_use_hardware_and_document_selection():
+    from semmap_haken.text_joint_colab import resource_plan,select_documents
+    t4=resource_plan(cpus=12,available_bytes=12*2**30,gpu_free_bytes=14*2**30,
+                     max_vertices=100_000,device="cuda")
+    l4=resource_plan(cpus=12,available_bytes=50*2**30,gpu_free_bytes=22*2**30,
+                     max_vertices=100_000,device="cuda")
+    assert t4["h1_workers"]==l4["h1_workers"]==12
+    assert 1<=t4["wishart_workers"]<=12 and l4["wishart_workers"]==12
+    assert t4["gpu_batch_size"]<l4["gpu_batch_size"]
+    assert select_documents([("x",100),("y",10),("z",50)],2)==["x","y"]
+    assert select_documents([("x",100),("y",10),("z",50)],0)==["x","y","z"]
+
+
+def test_colab_prepare_freezes_catalogue_and_launch_contract(runs,tmp_path,monkeypatch):
+    from semmap_haken import text_joint_colab as c
+    monkeypatch.setattr(c,"_available_cpus",lambda:4)
+    monkeypatch.setattr(c,"_available_memory_bytes",lambda:8*2**30)
+    s={"run_id":"pilot","profile":"PILOT","method":"wishart","network":"both",
+       "scope":"both","device":"cpu","max_vertices":1000,"max_edges":1000,
+       "max_candidate_pairs":100000,"max_comparisons":1000,
+       "work_root":str(tmp_path/"work"),"drive_root":str(tmp_path/"drive"),
+       "corpora":[str(r) for r in runs]}
+    # CI test disk can be small; actual staging keeps a reserve.
+    original=c.stage_compact_corpora
+    monkeypatch.setattr(c,"stage_compact_corpora",lambda *a,**kw:original(*a,**kw,reserve_bytes=0))
+    plan=c.prepare(s)
+    assert plan["planned_tasks"]==8 and plan["maximum_h1_fits"]==0
+    assert (tmp_path/"drive/runs/pilot/catalogue.duckdb").is_file()
+    assert c.prepare(s)==plan
+    with pytest.raises(ValueError,match="launch contract changed"):
+        c.prepare({**s,"max_edges":999})
