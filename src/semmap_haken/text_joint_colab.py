@@ -37,7 +37,7 @@ PROFILES = {
                    shuffles=[], probabilities=[], sample_seeds=[42],
                    restarts=3, nulls=0, selfsim_nulls=0, candidate_limit=10000,
                    max_levels=6),
-    # Intentionally global-only by default: 10*3*(1+2*99) fits per graph.
+    # Use global-only scope for this expensive profile when appropriate.
     "VALIDATION": dict(local_documents=3, global_documents=3, windows=[5],
                        shuffles=[], probabilities=[], sample_seeds=[42],
                        restarts=10, nulls=99, selfsim_nulls=19,
@@ -161,7 +161,7 @@ def resource_plan(*,cpus,available_bytes,gpu_free_bytes,max_vertices,device):
     batch=128
     if device=="cuda":
         raw=max(1,min(2048,int(gpu_free_bytes*.12/max(1,32*max_vertices))))
-        batch=2**(raw.bit_length()-1)
+        batch=(raw//32)*32 if raw>=32 else raw
     return dict(cpu_available=int(cpus),h1_workers=int(cpus),
                 wishart_workers=int(wishart_workers),sql_threads=int(sql_threads),
                 sql_memory_limit=f"{sql_mb}MB",gpu_batch_size=int(batch),device=device)
@@ -230,6 +230,12 @@ def prepare(raw):
     s=_settings(raw)
     work,remote,launch_path,catalogue,output=_paths(s)
     work.mkdir(parents=True,exist_ok=True)
+    for source in map(lambda x:Path(x).resolve(),s["corpora"]):
+        if (remote.is_relative_to(source) or launch_path.is_relative_to(source)
+                or source.is_relative_to(remote)):
+            raise ValueError("Research results must be outside original corpus roots")
+    if work.is_relative_to(Path(s["drive_root"]).resolve()):
+        raise ValueError("Local scratch must be outside Drive result storage")
     roots,source_identity=stage_compact_corpora(
         s["corpora"],work/"sources",workers=min(6,_available_cpus()))
     request={"settings":s,"revision":_git_revision(),"sources":source_identity}
@@ -263,7 +269,25 @@ def prepare(raw):
                 raise ValueError("Catalogue differs from frozen launch plan")
             plan=existing
         else:
-            profile={**PROFILES[s["profile"]],**s.get("overrides",{})}
+            overrides=s.get("overrides",{})
+            if not set(overrides)<=set(PROFILES[s["profile"]]):
+                raise ValueError("Unknown profile override")
+            profile={**PROFILES[s["profile"]],**overrides}
+            for field in ("windows","shuffles","probabilities","sample_seeds"):
+                profile[field]=sorted(set(profile[field]))
+            H1Config(restarts=int(profile["restarts"]),null_replicates=int(profile["nulls"]),
+                     workers=runtime["h1_workers"])
+            if not profile["windows"] or not all(type(w) is int and 1<=w<=4096 for w in profile["windows"]):
+                raise ValueError("Invalid text windows")
+            if not all(0<p<1 for p in profile["probabilities"]):
+                raise ValueError("Invalid p-sampling probability")
+            if profile["probabilities"] and not profile["sample_seeds"]:
+                raise ValueError("Missing p-sampling seeds")
+            if any(type(seed) is not int or not 0<=seed<2**63 for seed in
+                   profile["shuffles"]+profile["sample_seeds"]):
+                raise ValueError("Invalid seed")
+            if int(profile["selfsim_nulls"])<0 or int(profile["candidate_limit"])<1 or int(profile["max_levels"])<1:
+                raise ValueError("Invalid profile budget")
             local=select_documents(rows,int(profile["local_documents"]))
             cohort=select_documents(rows,int(profile["global_documents"]))
             tasks=_task_specs(local,s["scope"],s["network"],profile["windows"],
@@ -310,6 +334,9 @@ def run(raw,*,mode="AUTO"):
         raise RuntimeError("RESUME requires at least the frozen Wishart CPU-worker budget; use a larger runtime")
     if runtime["device"]!=resources["device"]:
         raise RuntimeError("RESUME numerical device differs from launch plan")
+    frozen_sql_mb=int(resources["sql_memory_limit"].removesuffix("MB"))
+    if frozen_sql_mb*10**6>_available_memory_bytes()*.6:
+        raise MemoryError("Not enough available RAM for the frozen SQL budget")
     if sha256(catalogue)!=plan["catalogue_sha256"]:
         raise ValueError("Prepared catalogue checksum differs")
     config=work/"launchers"/s["run_id"]/"wishart.yaml"
