@@ -105,9 +105,9 @@ extraction of relations expressed by the texts.
 
 The loader prechecks vertex/edge counts and refuses oversized inputs, never
 silently clipping. It preserves original assertion weights, but the existing
-nSBM H1 model ignores continuous edge weights. A scalable Wishart adapter,
-independent corpus-only text networks, batch experiments and hierarchy
-comparison are subsequent work. No real 100-document benchmark is claimed.
+nSBM H1 model ignores continuous edge weights. The shared Wishart/nSBM driver below now uses this same assertion graph.
+Independent corpus-only text networks and scientific hierarchy comparison
+remain subsequent work. No real 100-document benchmark is claimed.
 
 ## Verify
 
@@ -116,3 +116,80 @@ comparison are subsequent work. No real 100-document benchmark is claimed.
 The catalogue deliberately reads compact inputs on CPU using DuckDB threads
 and local spill. GPU is not used by this SQL stage. No extra DuckDB service,
 copy of the text corpus, or mutable distributed database is required.
+
+
+## Shared Wishart / nSBM pilot (P0.2–P1.2)
+
+After creating the catalogue, run from the checked-out repository:
+
+    python -m semmap_haken.text_joint_experiment \
+      --catalogue /content/semmap-catalogue/corpus.duckdb \
+      --output /content/semmap-research/joint-pilot-01 \
+      --wishart-config configs/wishart_conceptnet_colab.yaml \
+      --method both --scope both --max-vertices 100000 --max-edges 1000000 \
+      --restarts 2 --nulls 0 --workers 2 --device auto
+
+The default is a diagnostic pilot, NOT a significance experiment. The
+graph-tool environment must be available for nSBM. The Wishart-only mode
+does not require graph-tool. The joint driver:
+
+- verifies the registered compact sources and opens the catalogue read-only;
+  it uses a single verified session and revalidates sources before publication;
+- loads the global unique-assertion concept graph and/or each local graph
+  (use repeated --document-key to choose documents, or --scope global);
+- preserves directions, relation types, loops, and parallel assertions.
+  The shared comparison uses unit assertion multiplicities, not continuous
+  ConceptNet weights or document-support counts;
+- runs H1 using the existing grouped split and model fitter, and Wishart
+  independently on the SAME deterministic training split in method=both.
+  In method=wishart it uses the full selected graph;
+- passes the sparse relation layers directly to the existing Wishart runner;
+- records oversize, insufficient-memory, empty and inconclusive results,
+  rather than silently taking a prefix of a large graph;
+- writes input.json, wishart_input.json, per-method output directories,
+  progress.json and report.json. COMPLETED means that the planned tasks were
+  processed, NOT that all fits succeeded or that H1 was supported.
+
+Use --resume with exactly the same configuration, catalogue file, document
+keys, revision and output directory. Existing per-method checkpoints are
+reused; the joint driver itself uses local filesystem outputs. For Colab,
+persist the output tree and closed catalogue to Drive, and restore them to
+the same absolute paths. This CLI does not yet include automatic Drive sync
+during a session. An interrupted or skipped task is not a scientific result.
+A new output is required for changed budgets or configuration.
+
+For full H1 validation, register restart count, null count, alpha and stability
+criteria before fitting. The default stability gate requires >=3 restarts and
+mean finest informative-level ARI >=0.5 (override with --min-restart-ari
+only before the run). This is a configurable screening criterion, not a
+universally established scientific threshold.
+
+Observation support is derived from word positions and mapping eligibility
+for occurrence graphs, or concept co-presence across documents for the
+global graph. Negative candidates are restricted to that exposure, without
+using held-out relation labels to select the risk set. Existing independent
+degree-preserving and flat-model null generators are conditioned by bounded
+rejection sampling. When an admissible null cannot be obtained within
+--support-null-attempts (default 8), significance for that ensemble is
+not reported and the result is inconclusive. This is intentionally
+conservative: on a large graph or narrow window, acceptance may be extremely
+rare. A scalable calibrated constrained sampler and additional
+position/frequency nulls remain research work, not claimed completed.
+The nSBM model still ignores continuous weights.
+
+Use the current open_verified_catalogue() API for verified research queries.
+Plain DuckDB read-only inspection of a copied materialized catalogue is useful
+for diagnostics, but does not check the external source paths. Rebuild the
+catalogue if sources were moved or changed.
+
+The older text-corpus export command now reconstructs from verified compact
+sources rather than scanning archived (possibly capped) edge files. Its
+max_expanded_edges guard (default 10 million) refuses overly expensive full
+occurrence expansions, including proximity-weighted concept exports; use the
+compact unique-assertion joint catalogue path for large concept graphs.
+
+Scientific boundary: the global graph is a corpus-conditioned projection of
+ConceptNet, not an independent text-derived network. A shared fit input is
+necessary but insufficient for hierarchy/self-similarity evidence. Cross-
+document hierarchy alignment, independent text-only graphs, perturbation
+studies and W/S/I modelling remain later stages.

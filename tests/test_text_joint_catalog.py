@@ -249,3 +249,53 @@ colab:
     skipped = experiment.run_joint(out, tmp_path / "skip", method="wishart",
                                    wishart_config=config, max_edges=1)
     assert skipped["tasks"][0]["status"] == "skipped_budget"
+
+
+def test_joint_both_wishart_matches_h1_train_split(runs, tmp_path, monkeypatch):
+    """Actual dispatcher/H1 split/CSR path; a tiny deterministic test fitter."""
+    import numpy as np
+    from scipy import sparse
+    from semmap_haken import text_joint_experiment as experiment
+    from semmap_haken.hypothesis.runner import H1Config, _load_graph, _sha_bytes
+    out = tmp_path / "common.duckdb"
+    build_catalogue(runs, out)
+    config = tmp_path / "wishart.yaml"
+    config.write_text("""
+wishart:
+  metric: typed_wl
+  max_levels: 1
+  min_graph_nodes: 4
+  slow_modes: 2
+  mfpt_pairs: 1
+  mfpt_walks_per_pair: 1
+  mfpt_max_steps: 5
+  betweenness_samples: 1
+  clustering_samples: 1
+  distance_samples: 1
+colab:
+  device: cpu
+  cpu_workers: 1
+""")
+    real_runner = experiment.run_h1
+    def test_fit(graph, *, kind, seed, threads):
+        labels = [i%2 for i in range(graph.vertex_count)]
+        return {"kind": kind, "seed": seed, "mdl_bits": 100.,
+                "partitions": [labels], "blocks_by_level": [len(set(labels))]}
+    def with_test_fit(*args, **kwargs):
+        return real_runner(*args, **kwargs, fit_fn=test_fit)
+    monkeypatch.setattr(experiment, "run_h1", with_test_fit)
+    monkeypatch.setattr(experiment, "_available_memory_bytes", lambda: 4_000_000_000)
+    dest = tmp_path / "both"
+    result = experiment.run_joint(
+        out, dest, method="both", wishart_config=config, device="cpu",
+        h1_config=H1Config(restarts=1, null_replicates=0, train_fraction=.5,
+                           validation_fraction=0, bootstrap_repetitions=20, workers=1))
+    row = result["tasks"][0]
+    assert row["nsbm"]["status"] in ("inconclusive", "not_supported")
+    assert row["wishart"]["status"] == "complete"
+    train = _load_graph(dest/"global"/"nsbm"/"data"/"train")
+    assert 0 < train.edge_count < 4
+    identity = json.loads((dest/"global"/"wishart_input.json").read_text())
+    assert identity["graph_sha256"] == _sha_bytes(train)
+    matrix = sparse.load_npz(dest/"global"/"wishart"/"level_000"/"adjacency.npz")
+    assert np.isclose(matrix.sum(), train.edge_count)
