@@ -20,6 +20,7 @@ class ObservationSupport:
     max_distance: int | None = None
     document_masks: tuple[int, ...] | None = None
     allow_self: bool = True
+    simple_edges: bool = False
 
     def __post_init__(self):
         n = len(self.eligible)
@@ -56,7 +57,7 @@ class ObservationSupport:
     def fingerprint(self):
         return hashlib.sha256(json.dumps([
             self.eligible, self.positions, self.max_distance,
-            self.document_masks, self.allow_self
+            self.document_masks, self.allow_self, self.simple_edges
         ], separators=(",", ":")).encode()).hexdigest()
 
     def targets(self, source, candidates):
@@ -87,6 +88,15 @@ class ObservationSupport:
     def accepts(self, graph):
         if graph.vertex_count != len(self.eligible):
             raise ValueError("Support vertex count mismatch")
+        if self.simple_edges and graph.edge_count:
+            # One directed edge per typed lexical pair. Use lexsort, not a
+            # potentially overflowing packed N*N*R integer key.
+            order = np.lexsort((graph.target, graph.source, graph.relation))
+            a,b = order[:-1],order[1:]
+            if np.any((graph.source[a]==graph.source[b]) &
+                      (graph.target[a]==graph.target[b]) &
+                      (graph.relation[a]==graph.relation[b])):
+                return False
         for start in range(0, graph.edge_count, 65536):
             s = graph.source[start:start+65536]
             t = graph.target[start:start+65536]

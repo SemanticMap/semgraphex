@@ -314,6 +314,7 @@ def run_h1(
     group_keys: tuple[str, ...] | None = None,
     source_contract: dict | None = None,
     support: ObservationSupport | None = None,
+    checkpoint_hook: Callable | None = None,
 ) -> dict[str, object]:
     """Execute H1 with two conditional null controls and restart checkpointing.
 
@@ -351,6 +352,8 @@ def run_h1(
     _save_graph(split.validation, output / "data" / "validation")
     _save_graph(split.test, output / "data" / "test")
     train_path = output / "data" / "train"
+    if checkpoint_hook is not None:
+        checkpoint_hook(output, {"stage": "h1_split_committed"})
     n_all_tasks = 3 * config.restarts
     workers, threads = _worker_budget(config.workers, vertices=graph.vertex_count,
                                        edges=split.train.edge_count, tasks=n_all_tasks)
@@ -386,6 +389,8 @@ def run_h1(
         return selected, grouped
 
     real, real_summary = fit_all(train_path, "real")
+    if checkpoint_hook is not None:
+        checkpoint_hook(output, {"stage": "h1_real_fits_committed"})
     # Interpretability diagnostics are separate from the MDL selection rule:
     # equal block counts do not mean equal partitions across restarts.
     restart_hierarchies = []
@@ -464,6 +469,9 @@ def run_h1(
             _GRAPH_CACHE = None
             if sample_path.exists():
                 shutil.rmtree(sample_path)
+            if checkpoint_hook is not None:
+                checkpoint_hook(output, {"stage": "h1_null_committed",
+                                         "ensemble": ensemble, "replicate": i})
 
     # Prediction is assessed after choosing the best restart from training MDL.
     prediction = {}
@@ -553,4 +561,6 @@ def run_h1(
     }
     _json_atomic(output / "report.json", report)
     (output / "COMPLETED").write_text("completed\n", encoding="utf-8")
+    if checkpoint_hook is not None:
+        checkpoint_hook(output, {"stage": "h1_completed"})
     return report

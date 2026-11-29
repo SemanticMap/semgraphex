@@ -93,7 +93,8 @@ def _load_verified_text_graph(db, catalogue_sha256, *, document_key=None,
         ORDER BY document_key
     """).fetchall()
     # Check the registry is one-to-one; never silently accept duplicates.
-    selected_paths = [(d, path) for d, path in paths if d in set(docs)]
+    wanted = set(docs)
+    selected_paths = [(d, path) for d, path in paths if d in wanted]
     if len(selected_paths) != len(docs) or len({d for d, _ in selected_paths}) != len(docs):
         raise ValueError("Invalid occurrences file registry")
     names = ("_independent_tokens", "_independent_doc_pairs", "_independent_edges")
@@ -185,7 +186,7 @@ def _load_verified_text_graph(db, catalogue_sha256, *, document_key=None,
                 masks[index[word]] |= 1 << doc_index[d]
                 token_counts[index[word]] += int(c)
         support = ObservationSupport(tuple(True for _ in words),
-                                     document_masks=tuple(masks),allow_self=True)
+                                     document_masks=tuple(masks),allow_self=True,simple_edges=True)
         if not support.accepts(graph):
             raise ValueError("Invalid lexical graph observation support")
         contract = {
