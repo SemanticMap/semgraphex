@@ -299,3 +299,106 @@ colab:
     assert identity["graph_sha256"] == _sha_bytes(train)
     matrix = sparse.load_npz(dest/"global"/"wishart"/"level_000"/"adjacency.npz")
     assert np.isclose(matrix.sum(), train.edge_count)
+
+
+def test_independent_network_contains_unmapped_words_and_no_conceptnet_filter(database,tmp_path):
+    from semmap_haken.text_independent_graph import load_independent_text_graph,lexeme_uri
+    root=tmp_path/"independent"
+    make_run(database,root,[Document("a","cat quux dog cat"),Document("b","animal xyz")],cap=1)
+    catalogue=tmp_path/"independent.duckdb"
+    build_catalogue([root],catalogue)
+    obj=load_independent_text_graph(catalogue,window=1)
+    g=obj.graph
+    rows={(g.node_ids[u],g.node_ids[v]):int(w) for u,v,w in zip(g.source,g.target,g.weight)}
+    assert rows=={(lexeme_uri(a),lexeme_uri(b)):1 for a,b in
+                  [("cat","quux"),("quux","dog"),("dog","cat"),("animal","xyz")]}
+    assert obj.source_contract["observed_token_pairs"]==4
+    assert obj.source_contract["tokens"]==6
+    assert obj.support.simple_edges
+    assert obj.support.accepts(g)
+    with duckdb.connect(str(catalogue),read_only=True) as db:
+        a,b=[row[0] for row in db.execute(
+            "SELECT document_key FROM documents_all ORDER BY doc_id").fetchall()]
+    local=load_independent_text_graph(catalogue,document_key=a,window=2)
+    assert local.source_contract["observed_token_pairs"]==5
+    cohort=load_independent_text_graph(catalogue,corpus_document_keys=(b,),window=2)
+    assert cohort.graph.node_ids==(lexeme_uri("animal"),lexeme_uri("xyz"))
+    assert cohort.graph.edge_count==1
+    assert cohort.source_contract["document_keys"]==[b]
+    # The ConceptNet projection uses precisely the same disjoint cohort API.
+    from semmap_haken.text_joint_views import load_corpus_research_input
+    cn=load_corpus_research_input(catalogue,corpus_document_keys=(b,))
+    assert cn.graph.node_ids==("/c/en/animal",)
+    assert cn.graph.edge_count==0
+
+
+def test_independent_frequency_and_seeded_permutation_conservation(runs,tmp_path):
+    from semmap_haken.text_independent_graph import load_independent_text_graph,lexeme_uri
+    from semmap_haken.hypothesis.runner import _sha_bytes
+    out=tmp_path/"lexical.duckdb"
+    build_catalogue(runs,out)
+    original=load_independent_text_graph(out,window=2)
+    shuffled=load_independent_text_graph(out,window=2,shuffle_seed=37)
+    repeated=load_independent_text_graph(out,window=2,shuffle_seed=37)
+    assert original.graph.node_ids==shuffled.graph.node_ids
+    assert original.graph.weight.sum()==shuffled.graph.weight.sum()==7
+    assert original.support.document_masks==shuffled.support.document_masks
+    assert _sha_bytes(shuffled.graph)==_sha_bytes(repeated.graph)
+    assert shuffled.source_contract["position_shuffle_seed"]==37
+    with pytest.raises(ValueError,match="candidate pairs"):
+        load_independent_text_graph(out,window=2,max_candidate_pairs=1)
+    with pytest.raises(ValueError,match="exceeds budget"):
+        load_independent_text_graph(out,window=2,max_edges=1)
+
+
+def test_joint_drive_actual_wishart_restore_and_comparison(database,tmp_path,monkeypatch):
+    from semmap_haken import text_joint_experiment as experiment
+    from semmap_haken.text_joint_drive import run_joint_drive
+    import shutil
+    root=tmp_path/"source"
+    make_run(database,root,[Document("train","cat animal quux dog cat animal"),
+                            Document("heldout","cat dog quux animal dog")])
+    catalogue=tmp_path/"catalogue.duckdb"
+    build_catalogue([root],catalogue)
+    with duckdb.connect(str(catalogue),read_only=True) as db:
+        keys=dict(db.execute("SELECT doc_id,document_key FROM documents_all").fetchall())
+    cfg=tmp_path/"wishart.yaml"
+    cfg.write_text("""
+wishart:
+  metric: typed_wl
+  max_levels: 1
+  min_graph_nodes: 10
+  slow_modes: 2
+  mfpt_pairs: 1
+  mfpt_walks_per_pair: 1
+  mfpt_max_steps: 5
+  betweenness_samples: 1
+  clustering_samples: 1
+  distance_samples: 1
+colab:
+  device: cpu
+  cpu_workers: 1
+""")
+    monkeypatch.setattr(experiment,"_available_memory_bytes",lambda:4_000_000_000)
+    dest=tmp_path/"scratch-run"
+    drive=tmp_path/"drive-run"
+    options=dict(method="wishart",scope="both",network="text",text_windows=(1,2),
+                 document_keys=(keys["heldout"],),global_document_keys=(keys["train"],),
+                 sample_probabilities=(.8,),sample_seeds=(7,),min_shared=2,
+                 wishart_config=cfg,device="cpu")
+    result=run_joint_drive(catalogue,dest,drive_run_dir=drive,**options)
+    assert len(result["tasks"])==8
+    comparison=json.loads((dest/"comparison.json").read_text())
+    assert any(p["kind"]=="global_local" and p["disjoint_document_cohorts"]
+               for p in comparison["pairs"])
+    assert any(p["kind"]=="window_scale_refit" for p in comparison["pairs"])
+    assert any(p["kind"]=="p_sample_refit" for p in comparison["pairs"])
+    latest=json.loads((drive/"LATEST.json").read_text())
+    assert latest["complete"] is True
+    assert "report.json" in latest["files"]
+    # Simulate lost ephemeral Colab runtime, including catalogue.
+    shutil.rmtree(dest)
+    catalogue.unlink()
+    restored=run_joint_drive(catalogue,dest,drive_run_dir=drive,resume=True,**options)
+    assert restored==result
+    assert catalogue.is_file() and (dest/"COMPLETED").is_file()
