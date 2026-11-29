@@ -544,11 +544,13 @@ def main(argv=None):
     export.add_argument('--level', choices=['occurrence', 'concept'], default='occurrence')
     export.add_argument('--undirected', action='store_true')
     export.add_argument('--max-edges', type=int, default=2_000_000)
+    export.add_argument('--max-expanded-edges', type=int, default=10_000_000)
     args = parser.parse_args(argv)
     if args.command == 'export':
         from .text_export import export_prepared
         result = export_prepared(args.corpus, args.doc_id, args.output, level=args.level,
-                                 directed=not args.undirected, max_edges=args.max_edges)
+                                 directed=not args.undirected, max_edges=args.max_edges,
+                                 max_expanded_edges=args.max_expanded_edges)
     else:
         import yaml
         config = yaml.safe_load(args.config.read_text(encoding='utf-8'))

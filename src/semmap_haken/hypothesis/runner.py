@@ -21,7 +21,8 @@ import numpy as np
 
 from .graph import TypedGraph
 from .inference import fit_one, MODEL_KINDS
-from .nulls import stub_matching_null, flat_dc_sbm_null, typed_degrees
+from .nulls import stub_matching_null, flat_dc_sbm_null, typed_degrees, conditional_support_null
+from .observation import ObservationSupport
 from .predict import ranking_metrics
 from .hierarchy_validation import hierarchy_restart_stability
 from .splits import split_graph
@@ -41,6 +42,8 @@ class H1Config:
     bootstrap_repetitions: int = 500
     alpha: float = .05
     noninferiority_margin: float = .01
+    min_restart_ari: float = .5
+    support_null_attempts: int = 8
 
     def __post_init__(self):
         if self.restarts < 1 or self.null_replicates < 0 or self.negatives < 1:
@@ -54,6 +57,8 @@ class H1Config:
         if not (0 < self.train_fraction < 1 and
                 0 <= self.validation_fraction < 1 - self.train_fraction):
             raise ValueError("invalid data-split fractions")
+        if not 0 <= self.min_restart_ari <= 1 or self.support_null_attempts < 1:
+            raise ValueError("invalid stability threshold or support-null budget")
         if not 0 < self.alpha < 1 or self.noninferiority_margin < 0:
             raise ValueError("invalid significance threshold or margin")
 
@@ -158,7 +163,11 @@ def _worker_budget(requested: int | str, *, vertices: int, edges: int, tasks: in
     cpus = _available_cpus()
     # Conservatively allow several graph-tool state copies beyond edge arrays.
     estimate = max(250_000_000, (vertices * 128 + edges * 256) * 10)
-    max_by_ram = max(1, int(_available_memory_bytes() * .5 // estimate))
+    available = _available_memory_bytes()
+    max_by_ram = int(available * .5 // estimate)
+    if max_by_ram < 1:
+        raise MemoryError(f"Insufficient RAM for one estimated fit: {estimate} bytes "
+                          f"(available={available}; half reserved for coordinator)")
     cap = min(max_by_ram, max(1, tasks), cpus)
     workers = min(cap, cpus if requested == "auto" else requested)
     threads = max(1, cpus // workers)
@@ -304,6 +313,8 @@ def run_h1(
     fit_fn: Callable | None = None, flat_sampler: Callable | None = None,
     group_keys: tuple[str, ...] | None = None,
     source_contract: dict | None = None,
+    support: ObservationSupport | None = None,
+    checkpoint_hook: Callable | None = None,
 ) -> dict[str, object]:
     """Execute H1 with two conditional null controls and restart checkpointing.
 
@@ -314,6 +325,10 @@ def run_h1(
     output = Path(output)
     manifest = _identity_manifest(graph, config, group_keys=group_keys,
                                   source_contract=source_contract)
+    if support is not None:
+        if not support.accepts(graph):
+            raise ValueError("Input graph violates observation support")
+        manifest["observation_support_sha256"] = support.fingerprint()
     manifest_path = output / "manifest.json"
     if resume:
         if not manifest_path.exists():
@@ -337,6 +352,8 @@ def run_h1(
     _save_graph(split.validation, output / "data" / "validation")
     _save_graph(split.test, output / "data" / "test")
     train_path = output / "data" / "train"
+    if checkpoint_hook is not None:
+        checkpoint_hook(output, {"stage": "h1_split_committed"})
     n_all_tasks = 3 * config.restarts
     workers, threads = _worker_budget(config.workers, vertices=graph.vertex_count,
                                        edges=split.train.edge_count, tasks=n_all_tasks)
@@ -372,6 +389,8 @@ def run_h1(
         return selected, grouped
 
     real, real_summary = fit_all(train_path, "real")
+    if checkpoint_hook is not None:
+        checkpoint_hook(output, {"stage": "h1_real_fits_committed"})
     # Interpretability diagnostics are separate from the MDL selection rule:
     # equal block counts do not mean equal partitions across restarts.
     restart_hierarchies = []
@@ -392,6 +411,7 @@ def run_h1(
                                         "conditional_flat_dc_sbm": []}
     null_diagnostics: dict[str, list[dict]] = {name: [] for name in controls}
     n_ran = 0
+    support_failures = {}
     generator_flat = flat_sampler or flat_dc_sbm_null
     for ensemble in controls:
         for i in range(config.null_replicates):
@@ -414,10 +434,19 @@ def run_h1(
                 else:
                     # Sample once; retained on interruption, discarded after the
                     # last successful fit to avoid 2*N full-graph copies.
-                    sample, diagnostic = (
-                        stub_matching_null(split.train, seed=seed) if ensemble == "configuration"
-                        else generator_flat(split.train, best_flat, seed=seed)
-                    )
+                    def generator(draw_seed):
+                        return (stub_matching_null(split.train, seed=draw_seed)
+                                if ensemble == "configuration" else
+                                generator_flat(split.train, best_flat, seed=draw_seed))
+                    if support is None:
+                        sample, diagnostic = generator(seed)
+                    else:
+                        sample, diagnostic = conditional_support_null(
+                            generator, seed=seed, support=support,
+                            max_attempts=config.support_null_attempts)
+                    if sample is None:
+                        support_failures[ensemble] = diagnostic
+                        break
                     if any(not np.array_equal(a,b) for a,b in
                            zip(typed_degrees(sample), typed_degrees(split.train))):
                         raise AssertionError("control changed typed directed degree counts")
@@ -440,6 +469,9 @@ def run_h1(
             _GRAPH_CACHE = None
             if sample_path.exists():
                 shutil.rmtree(sample_path)
+            if checkpoint_hook is not None:
+                checkpoint_hook(output, {"stage": "h1_null_committed",
+                                         "ensemble": ensemble, "replicate": i})
 
     # Prediction is assessed after choosing the best restart from training MDL.
     prediction = {}
@@ -449,10 +481,10 @@ def run_h1(
         validation = ranking_metrics(split.train, split.validation,
                                      np.asarray(partitions[0]), seed=config.seed + 19,
                                      negatives=config.negatives, known=graph,
-                                     degree_corrected=dc)
+                                     degree_corrected=dc, support=support)
         test = ranking_metrics(split.train, split.test, np.asarray(partitions[0]),
                                seed=config.seed + 37, negatives=config.negatives,
-                               known=graph, degree_corrected=dc)
+                               known=graph, degree_corrected=dc, support=support)
         prediction[kind] = {"validation": validation, "test": test}
     nested_ranks = prediction["nested-DC-SBM"]["test"]["reciprocal_ranks"]
     flat_ranks = prediction["DC-SBM"]["test"]["reciprocal_ranks"]
@@ -467,8 +499,10 @@ def run_h1(
         null_report[name] = {
             "mdlgain_controls": controls[name],
             "diagnostics": null_diagnostics[name],
+            "support_failure": support_failures.get(name),
             "significance": (empirical_upper_tail(train_mdl_gain, controls[name])
-                             if controls[name] else None),
+                             if controls[name] and len(controls[name]) == config.null_replicates
+                             and name not in support_failures else None),
         }
     verdict = h1_verdict(
         mdl_gain=train_mdl_gain,
@@ -481,7 +515,20 @@ def run_h1(
         control_replicates=config.null_replicates,
         noninferiority_margin=config.noninferiority_margin, alpha=config.alpha,
     )
+    stability = real_summary["nested-DC-SBM"]["restart_stability"]
+    ari = stability["finest_ari_mean"]
+    if support_failures:
+        verdict = {"status": "inconclusive", "reason": "admissible null sampling exhausted",
+                   "preliminary_verdict": verdict}
+    elif verdict["status"] == "supported" and (
+        config.restarts < 3 or ari is None or ari < config.min_restart_ari
+    ):
+        verdict = {"status": "inconclusive", "reason": "insufficient restart stability",
+                   "preliminary_verdict": verdict}
     report = {
+        "restart_stability_gate": {"minimum_ari": config.min_restart_ari,
+                                   "minimum_restarts": 3, "observed_ari": ari},
+        "observation_support_sha256": support.fingerprint() if support is not None else None,
         "status": verdict["status"], "decision": verdict,
         "hypothesis": "H1 statistical multiscale structure, not graphex limit",
         "counts": {"vertices": graph.vertex_count, "assertions": graph.edge_count,
@@ -514,4 +561,6 @@ def run_h1(
     }
     _json_atomic(output / "report.json", report)
     (output / "COMPLETED").write_text("completed\n", encoding="utf-8")
+    if checkpoint_hook is not None:
+        checkpoint_hook(output, {"stage": "h1_completed"})
     return report

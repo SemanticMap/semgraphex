@@ -6,6 +6,7 @@ from collections import defaultdict
 import numpy as np
 
 from .graph import TypedGraph
+from .observation import ObservationSupport
 
 
 class BlockScorer:
@@ -95,19 +96,19 @@ def _negative_candidates(
                 if len(selected) == needed:
                     break
     if len(selected) < needed:
-        # Fallback supports near-complete neighborhoods without unbounded loops.
-        for k in range(vertex_count):
-            if k not in forbidden and k not in seen:
-                selected.append(k)
-                seen.add(k)
-                if len(selected) == needed:
-                    break
+        # Uniform fallback for dense neighborhoods, never a low-ID prefix.
+        remaining = np.fromiter((k for k in range(vertex_count)
+                                 if k not in forbidden and k not in seen),
+                                dtype=np.int64)
+        selected.extend(map(int, rng.choice(remaining, size=needed-len(selected),
+                                           replace=False)))
     return np.asarray(selected, dtype=np.int64)
 
 
 def ranking_metrics(
     train: TypedGraph, heldout: TypedGraph, partition: np.ndarray, *,
     seed: int, negatives: int, degree_corrected: bool, known: TypedGraph | None = None,
+    support: ObservationSupport | None = None,
 ) -> dict[str, object]:
     """Rank each unique true held-out triple against shared sampled unobserved targets.
 
@@ -123,6 +124,10 @@ def ranking_metrics(
     if known is not None and (known.node_ids != train.node_ids or
                               known.relation_names != train.relation_names):
         raise ValueError("known graph indexing mismatch")
+    if support is not None and (
+            not support.accepts(train) or not support.accepts(heldout)
+            or (known is not None and not support.accepts(known))):
+        raise ValueError("Graph violates observation support")
     scorer = BlockScorer(train, partition, degree_corrected=degree_corrected)
     rng = np.random.default_rng(seed)
     positive = defaultdict(set)
@@ -140,7 +145,23 @@ def ranking_metrics(
         if u == v:
             continue
         forbidden = positive[(u, r)] | {u}
-        other = _negative_candidates(rng, train.vertex_count, forbidden, count=negatives)
+        if support is None:
+            other = _negative_candidates(rng, train.vertex_count, forbidden, count=negatives)
+        else:
+            if support.max_distance is None:
+                trial = _negative_candidates(rng, train.vertex_count, forbidden,
+                                             count=min(train.vertex_count, 4*negatives))
+                other = support.targets(u, trial)[:negatives]
+            else:
+                other = np.empty(0, dtype=np.int64)
+            if len(other) < negatives:
+                remaining = support.candidate_pool(u)
+                blocked = forbidden | set(map(int, other))
+                remaining = np.asarray([t for t in remaining if int(t) not in blocked],
+                                       dtype=np.int64)
+                extra = rng.choice(remaining, size=min(negatives-len(other),len(remaining)),
+                                   replace=False)
+                other = np.concatenate((other, extra))
         if not other.size:
             continue
         scores = scorer.scores(u, r, np.concatenate(([v], other)))
@@ -184,6 +205,8 @@ def ranking_metrics(
         "reciprocal_ranks": reciprocal,
         "query_sources": query_sources,
         "score_kind": "smoothed_block_propensity",
-        "negative_sampling": "unobserved target candidates excluding all known positives",
+        "negative_sampling": ("unobserved targets restricted to observation opportunities"
+                              if support is not None else
+                              "unobserved target candidates excluding all known positives"),
         "ranking_scope": "sampled unobserved candidates; not all-entity ranking",
     }

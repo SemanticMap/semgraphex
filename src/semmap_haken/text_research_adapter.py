@@ -15,6 +15,7 @@ from typing import Literal
 import numpy as np
 
 from .hypothesis.graph import TypedGraph
+from .hypothesis.observation import ObservationSupport
 from .text_research import open_research_views
 
 
@@ -34,6 +35,7 @@ class TypedTextGraph:
     holdout_groups: tuple[str, ...]
     weight_semantics: str
     position_shuffle_seed: int | None = None
+    observation_support: ObservationSupport | None = None
 
     @property
     def provenance_complete(self) -> bool:
@@ -148,7 +150,18 @@ def load_typed_text_graph(
                 "reduce the view or increase the budget explicitly"
             )
         raw_nodes = tuple(row[0] for row in db.execute(node_query).fetchall())
+        support = None
         if projection == "occurrence":
+            positions = db.execute(
+                "SELECT " + ("shuffled_start" if position_shuffle_seed is not None else "char_start")
+                + ", concept_uri IS NOT NULL FROM "
+                + ("research_shuffled_occurrences" if position_shuffle_seed is not None
+                   else "research_occurrences") + " ORDER BY occurrence_id"
+            ).fetchall()
+            support = ObservationSupport(
+                eligible=tuple(bool(r[1]) for r in positions),
+                positions=tuple(int(r[0]) for r in positions),
+                max_distance=max_distance_chars, allow_self=False)
             prefix = hashlib.sha256(doc_id.encode("utf-8")).hexdigest()
             node_ids = tuple(f"urn:semmap:{prefix}:word:{int(i):012d}"
                              for i in raw_nodes)
@@ -208,5 +221,5 @@ def load_typed_text_graph(
             view.audit_row["state"], tuple(origin_ids),
             tuple(source_concepts), tuple(target_concepts),
             tuple(source_occ), tuple(target_occ), tuple(distances),
-            tuple(holdout), weight_kind, position_shuffle_seed,
+            tuple(holdout), weight_kind, position_shuffle_seed, support,
         )

@@ -991,8 +991,31 @@ def run_wishart_hierarchy(
     checkpoint_config_hash: str | None = None,
     checkpoint_input_hash: str | None = None,
     checkpoint_code_revision: str = "unknown",
+    initial_relation_layers: Mapping[str, sparse.csr_matrix] | None = None,
 ) -> WishartRunSummary:
     """Learn persistent graph symbols, contract profitable instances, and repeat."""
+    # The catalogue adapter supplies canonical sparse layers directly. Do
+    # not reconstruct millions of Python selected-edge dictionaries.
+    if initial_relation_layers is not None:
+        checked = {}
+        total = sparse.csr_matrix(graph.adjacency.shape, dtype=np.float64)
+        for name, layer in sorted(initial_relation_layers.items()):
+            matrix = layer.tocsr().astype(np.float64, copy=True)
+            matrix.sum_duplicates()
+            matrix.eliminate_zeros()
+            matrix.sort_indices()
+            if (not name or matrix.shape != graph.adjacency.shape
+                    or not np.all(np.isfinite(matrix.data))
+                    or np.any(matrix.data < 0)):
+                raise ValueError("Invalid initial typed CSR layer")
+            if not directed and (matrix != matrix.T).nnz:
+                raise ValueError("Undirected typed layer must be symmetric")
+            checked[name] = matrix
+            total = total + matrix
+        delta = (total - graph.adjacency).tocsr()
+        if delta.nnz and not np.allclose(delta.data, 0, atol=1e-10, rtol=0):
+            raise ValueError("Initial typed CSR layers do not sum to adjacency")
+        initial_relation_layers = checked
     started = time.perf_counter()
     destination = Path(output_dir)
     destination.mkdir(parents=True, exist_ok=True)
@@ -1039,6 +1062,11 @@ def run_wishart_hierarchy(
             digest.update(node_id.encode("utf-8") + b"\\0")
         for edge in graph.selected_edges:
             digest.update(json.dumps(edge, sort_keys=True).encode("utf-8") + b"\\n")
+        if initial_relation_layers is not None:
+            for name, layer in sorted(initial_relation_layers.items()):
+                digest.update(name.encode("utf-8") + b"\0")
+                for values in (layer.indptr, layer.indices, layer.data):
+                    digest.update(values.tobytes())
         checkpoint_input_hash = digest.hexdigest()
 
     initial_nodes = int(graph.adjacency.shape[0])
@@ -1076,7 +1104,8 @@ def run_wishart_hierarchy(
             )
     else:
         current = graph.adjacency.tocsr().astype(np.float64, copy=False)
-        relation_layers = relation_layers_from_prepared(graph, directed=directed)
+        relation_layers = (dict(initial_relation_layers) if initial_relation_layers is not None
+                           else relation_layers_from_prepared(graph, directed=directed))
         memberships: dict[int, tuple[str, ...]] = {
             i: (node_id,) for i, node_id in enumerate(graph.node_ids)
         }
