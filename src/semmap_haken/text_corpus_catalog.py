@@ -7,6 +7,7 @@ but never scanned or used to infer missing edges.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -189,12 +190,50 @@ def build_catalogue(corpora, output, *, threads=4, memory_limit="2GB",
                     sha256(Path(root) / "manifest.json") != manifest_hash or
                     not (Path(root) / "COMPLETED").is_file()):
                     raise ValueError(f"Source changed during build: {root}")
+            # Recheck the actual compact research inputs, not merely their
+            # manifests, so a change during SQL scans cannot be published.
+            for _, name, path, digest, used in files:
+                if used and sha256(Path(path)) != digest:
+                    raise ValueError(f"Research source changed during build: {path}")
             if destination.exists():
                 raise FileExistsError(destination)
             os.replace(staged, destination)
         return {"output": str(destination), **summary}
     finally:
         lock.unlink(missing_ok=True)
+
+
+def verify_catalogue_sources(db):
+    """Check the external sources against the immutable catalogue registry.
+
+    Do not scan capped edge archives. A moved or changed source is a hard
+    error for research queries; a materialized snapshot can be inspected
+    separately with an explicitly unchecked read-only DuckDB connection.
+    """
+    for root, run_id, manifest_hash in db.execute(
+        "SELECT root, run_id, manifest_sha256 FROM runs ORDER BY run_id"
+    ).fetchall():
+        root = Path(root)
+        if (not (root / "COMPLETED").is_file() or
+                sha256(root / "run.json") != run_id or
+                sha256(root / "manifest.json") != manifest_hash):
+            raise ValueError(f"Catalogue source contract changed: {root}")
+    for path, digest in db.execute(
+        "SELECT path, sha256 FROM parquet_files WHERE verified_research_source ORDER BY path"
+    ).fetchall():
+        if sha256(Path(path)) != digest:
+            raise ValueError(f"Catalogue research source checksum mismatch: {path}")
+
+
+@contextmanager
+def open_verified_catalogue(path):
+    """Open read-only and verify all registered research sources."""
+    import duckdb
+    with duckdb.connect(str(path), read_only=True) as db:
+        if db.execute("SELECT schema_version FROM catalogue_metadata").fetchone() != (1,):
+            raise ValueError("Unsupported joint catalogue schema")
+        verify_catalogue_sources(db)
+        yield db
 
 
 def main(argv=None):

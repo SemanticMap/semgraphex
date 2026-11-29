@@ -208,31 +208,57 @@ def catalogue_summary(db):
     return out
 
 
-def load_corpus_typed_graph(catalogue, *, max_vertices=100_000, max_edges=1_000_000):
-    """Bounded global graph for existing H1/nSBM: one edge per unique assertion.
+from dataclasses import dataclass
+from pathlib import Path
 
-    Document support and occurrence multiplicity remain separately accessible
-    in corpus_assertions / corpus_concept_graph. Do not silently duplicate
-    assertions or reinterpret support as independently observed links.
-    The existing H1 runner groups reciprocal and parallel concept edges.
+
+@dataclass(frozen=True)
+class CorpusGraphInput:
+    graph: object
+    support: object
+    source_contract: dict
+
+
+def load_corpus_research_input(catalogue, *, document_key=None,
+                               max_vertices=100_000, max_edges=1_000_000):
+    """One bounded concept graph, global or per document, with exposure.
+
+    Use a shared vertex/edge contract for Wishart and nSBM. Global assertion
+    IDs are unique; document frequency never masquerades as independent edges.
     """
-    import duckdb
     import numpy as np
     from .hypothesis.graph import TypedGraph
+    from .hypothesis.observation import ObservationSupport
+    from .text_corpus_catalog import open_verified_catalogue
+    from .text_corpus import sha256
     if any(type(x) is not int or x < 1 for x in (max_vertices, max_edges)):
         raise ValueError("Positive integer vertex/edge budgets required")
-    with duckdb.connect(str(catalogue), read_only=True) as db:
-        if db.execute("SELECT schema_version FROM catalogue_metadata").fetchone() != (1,):
-            raise ValueError("Unsupported joint catalogue schema")
-        n = db.execute("SELECT count(*) FROM corpus_concepts").fetchone()[0]
-        m = db.execute("SELECT count(*) FROM corpus_assertions").fetchone()[0]
+    with open_verified_catalogue(catalogue) as db:
+        if document_key is None:
+            nodes_sql = "SELECT concept_uri FROM corpus_concepts"
+            edges_sql = "SELECT assertion_id, source_concept, target_concept, relation_uri, conceptnet_weight FROM corpus_assertions"
+            presence_sql = "SELECT document_key, concept_uri FROM document_concepts"
+            docs = [x[0] for x in db.execute(
+                "SELECT document_key FROM documents_all ORDER BY document_key"
+            ).fetchall()]
+        else:
+            if db.execute("SELECT count(*) FROM documents_all WHERE document_key=?",
+                          [document_key]).fetchone()[0] != 1:
+                raise ValueError("Unknown catalogue document_key")
+            where = " WHERE document_key=" + _literal(document_key)
+            nodes_sql = "SELECT concept_uri FROM document_concepts" + where
+            edges_sql = ("SELECT assertion_id, source_concept, target_concept, relation_uri, "
+                         "conceptnet_weight FROM document_assertions" + where)
+            presence_sql = "SELECT document_key, concept_uri FROM document_concepts" + where
+            docs = [document_key]
+        n = db.execute(f"SELECT count(*) FROM ({nodes_sql})").fetchone()[0]
+        m = db.execute(f"SELECT count(*) FROM ({edges_sql})").fetchone()[0]
         if n > max_vertices or m > max_edges:
-            raise ValueError(f"Global graph exceeds budget: vertices={n}, edges={m}; "
-                             "no silent clipping")
-        nodes = tuple(x[0] for x in db.execute(
-            "SELECT concept_uri FROM corpus_concepts ORDER BY node_id").fetchall())
+            raise ValueError(f"Graph exceeds budget: vertices={n}, edges={m}; no silent clipping")
+        nodes = tuple(x[0] for x in db.execute(nodes_sql + " ORDER BY concept_uri").fetchall())
+        index = {uri: i for i, uri in enumerate(nodes)}
         relations = tuple(x[0] for x in db.execute(
-            "SELECT DISTINCT relation_uri FROM corpus_assertions ORDER BY relation_uri"
+            f"SELECT DISTINCT relation_uri FROM ({edges_sql}) ORDER BY relation_uri"
         ).fetchall())
         relation_id = {r: i for i, r in enumerate(relations)}
         source = np.empty(m, dtype=np.int64)
@@ -240,21 +266,42 @@ def load_corpus_typed_graph(catalogue, *, max_vertices=100_000, max_edges=1_000_
         relation = np.empty(m, dtype=np.int32)
         weight = np.empty(m, dtype=np.float64)
         assertion_ids = []
-        cursor = db.execute("""
-            SELECT s.node_id, t.node_id, a.relation_uri, a.conceptnet_weight, a.assertion_id
-            FROM corpus_assertions a
-            JOIN corpus_concepts s ON a.source_concept=s.concept_uri
-            JOIN corpus_concepts t ON a.target_concept=t.concept_uri
-            ORDER BY a.assertion_id
-        """)
+        cursor = db.execute(edges_sql + " ORDER BY assertion_id")
         offset = 0
         while batch := cursor.fetchmany(8192):
-            for src, dst, rel, w, aid in batch:
-                source[offset], target[offset] = src, dst
+            for aid, src, dst, rel, w in batch:
+                source[offset], target[offset] = index[src], index[dst]
                 relation[offset], weight[offset] = relation_id[rel], w
                 assertion_ids.append(aid)
                 offset += 1
         if offset != m:
-            raise ValueError("Global graph count changed")
-        return TypedGraph(nodes, relations, source, target, relation, weight,
-                          tuple(assertion_ids))
+            raise ValueError("Graph count changed")
+        graph = TypedGraph(nodes, relations, source, target, relation, weight,
+                           tuple(assertion_ids))
+        # A pair of corpus concepts is an observation opportunity only if
+        # they were both present in at least one source document. These masks
+        # use word presence, never the truth of a held-out relation.
+        doc_index = {key: i for i, key in enumerate(docs)}
+        masks = [0] * n
+        cursor = db.execute(presence_sql)
+        while batch := cursor.fetchmany(8192):
+            for key, uri in batch:
+                masks[index[uri]] |= 1 << doc_index[key]
+        support = ObservationSupport(tuple(True for _ in nodes),
+                                     document_masks=tuple(masks))
+        if not support.accepts(graph):
+            raise ValueError("Assertion lacks a co-presence observation opportunity")
+        contract = {
+            "catalogue_sha256": sha256(Path(catalogue)),
+            "document_key": document_key,
+            "projection": "unique ConceptNet assertions",
+            "observation_support_sha256": support.fingerprint(),
+            "weights_modelled_by_h1": False,
+        }
+        return CorpusGraphInput(graph, support, contract)
+
+
+def load_corpus_typed_graph(catalogue, *, max_vertices=100_000, max_edges=1_000_000):
+    """Backward-compatible bounded global graph; new callers use research input."""
+    return load_corpus_research_input(catalogue, max_vertices=max_vertices,
+                                      max_edges=max_edges).graph
