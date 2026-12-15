@@ -55,6 +55,13 @@ throughput.
 
 Install a separate Python 3.12 micromamba environment with graph-tool
 2.98 when needed, DuckDB 1.4.3, PyTorch 2.6.0/cu124 when GPU required.
+The notebook uses a fresh `-py312-v2` local environment prefix, installs
+DuckDB first from conda-forge (`python-duckdb=1.4.3`) with a fallback to
+the exact binary wheel from PyPI, and checks its import and a real SQL
+query. Colab-specific PIP_* settings are not inherited; pip uses explicit
+package indexes for external downloads. Bootstrap subprocess output is
+captured in local logs and printed on failure. Editable installation uses
+preinstalled build requirements without build isolation.
 The notebook records numerical package versions and an explicit conda
 lock when available; the bootstrap executable itself is not pinned.
 Preflight runs actual graph-tool integration and CUDA kNN in that

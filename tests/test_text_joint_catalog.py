@@ -468,6 +468,12 @@ def test_joint_colab_notebook_is_pinned_and_python_cells_compile():
     assert 'ALLOW_MISSING_ROOT_MARKER = True' in source
     assert '"allow_missing_root_marker": ALLOW_MISSING_ROOT_MARKER' in source
     assert "semmap_haken.text_joint_colab" in source and "cuda_cosine_neighbors" in source
+    assert '"python-duckdb="+DUCKDB_VERSION' in source
+    assert '"--only-binary=:all:"' in source
+    assert "SELECT 42" in source
+    assert "stderr=subprocess.STDOUT" in source
+    assert '"--no-build-isolation"' in source
+    assert '"-py312-v2"' in source
 
 
 def test_colab_recovers_missing_root_marker_without_touching_source(runs,tmp_path):
