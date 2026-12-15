@@ -120,6 +120,12 @@ def flat_dc_sbm_null(
             directed=True, micro_degs=True, micro_ers=True,
         )
         ends = np.asarray(sampled.get_edges(), dtype=np.int64)[:, :2]
+        observed_pairs = sparse.coo_matrix(
+            (np.ones(len(ends), dtype=np.int64),
+             (block[ends[:, 0]], block[ends[:, 1]])), shape=(blocks, blocks)
+        ).tocsr()
+        if (observed_pairs != pair_counts).nnz:
+            raise AssertionError("flat DC-SBM generator changed relation-specific block counts")
         sources.append(ends[:, 0])
         targets.append(ends[:, 1])
         relations.append(np.full(len(ends), r, dtype=np.int32))
@@ -134,3 +140,22 @@ def flat_dc_sbm_null(
                  "flat_blocks": blocks, "self_loops_allowed": True,
                  "parallel_edges_allowed": True, "edge_count": obj.edge_count,
                  "loops": int(np.count_nonzero(u == v))}
+
+
+def conditional_support_null(generator, *, seed, support, max_attempts=8):
+    """Condition an independent null generator by exact rejection.
+
+    Narrow windows can make the acceptance probability extremely small.
+    Return no sample at the bounded attempt limit, never an approximate null.
+    """
+    if max_attempts < 1:
+        raise ValueError("max_attempts must be positive")
+    rng = np.random.default_rng(seed)
+    for attempt in range(max_attempts):
+        candidate_seed = int(rng.integers(0, 2**31-1))
+        sample, diagnostic = generator(candidate_seed)
+        if support is None or support.accepts(sample):
+            return sample, {**diagnostic, "support_conditioned": support is not None,
+                            "support_attempts": attempt+1, "proposal_seed": candidate_seed}
+    return None, {"support_conditioned": True, "support_attempts": max_attempts,
+                  "status": "inconclusive", "reason": "no admissible independent null draw"}

@@ -63,6 +63,7 @@ def run_text_h1(
         resume=resume,
         group_keys=typed.holdout_groups,
         source_contract=source_contract,
+        support=typed.observation_support,
         fit_fn=fit_fn,
         flat_sampler=flat_sampler,
     )

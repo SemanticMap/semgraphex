@@ -278,7 +278,10 @@ def _eigen(W: sparse.csr_matrix, deg: np.ndarray, *, n_modes: int, teleport: flo
         vals, vec = np.linalg.eigh(dense)
         return vals[-k:][::-1], vec[:, -k:][:, ::-1]
     op = LinearOperator((n,n), matvec=multiply, dtype=float)
-    vals, vec = eigsh(op, k=k, which="LA", tol=1e-5, maxiter=8000)
+    # Reproducible starting vector; degenerate eigenvalues still require
+    # subspace rather than individual-eigenvector interpretation.
+    v0 = np.random.default_rng(42).standard_normal(n)
+    vals, vec = eigsh(op, k=k, which="LA", tol=1e-5, maxiter=8000, v0=v0)
     ix = np.argsort(vals)[::-1]
     return vals[ix], vec[:, ix]
 

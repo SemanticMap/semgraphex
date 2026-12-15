@@ -16,7 +16,7 @@ from .text_corpus import _literal, _verify_document, sha256
 
 
 def audit_corpus(corpus: str | Path, *, verify: bool = True,
-                 doc_id: str | None = None) -> dict:
+                 doc_id: str | None = None, research_sources_only: bool = False) -> dict:
     """Admit only integrity-checked, demonstrably full graphs to primary H1.
 
     Capped documents remain suitable for reconstructing the full *implicit*
@@ -58,7 +58,14 @@ def audit_corpus(corpus: str | Path, *, verify: bool = True,
         if local != entry:
             raise ValueError(f"Published manifest differs for document {doc_id}")
         if verify:
-            _verify_document(folder, identity)
+            if research_sources_only:
+                if not (folder / "COMPLETED").is_file():
+                    raise ValueError(f"Incomplete document output: {folder}")
+                for name in ("text.txt", "occurrences.parquet", "assertions.parquet"):
+                    if local["checksums"].get(name) != sha256(folder / name):
+                        raise ValueError(f"Checksum mismatch: {folder / name}")
+            else:
+                _verify_document(folder, identity)
             if local["checksums"].get("text.txt") != identity["text_sha256"]:
                 raise ValueError(f"Source text checksum mismatch for {doc_id}")
         stored = entry["edge_count"]
@@ -83,7 +90,8 @@ def audit_corpus(corpus: str | Path, *, verify: bool = True,
             "doc_id": doc_id, "key": key, "state": state,
             "word_count": entry["word_count"], "mapped_words": entry["mapped_words"],
             "stored_edges": stored, "expected_edges": expected,
-            "omitted_edges": omitted, "primary_h1_eligible": verify and state == "full",
+            "omitted_edges": omitted, "primary_h1_eligible": verify and not research_sources_only and state == "full",
+            "assertion_count": entry["assertion_count"],
             "implicit_reconstruction_available": verify,
         })
     if selected_id is not None and not results:
@@ -96,6 +104,8 @@ def audit_corpus(corpus: str | Path, *, verify: bool = True,
         "root": str(root),
         "integrity": ("sha256_verified" if selected_id is None
                       else "selected_document_sha256_verified") if verify else "unchecked",
+        "verification_scope": ("research_sources_only" if verify and research_sources_only
+                               else "all_manifest_files" if verify else "unchecked"),
         "corpus_document_count": len(rows),
         "selected_document_id": selected_id,
         "run_sha256": manifest["run_sha256"],
@@ -163,7 +173,7 @@ def open_research_views(corpus: str | Path, doc_id: str, *,
         raise ValueError("seed must be an integer")
     if not verify:
         raise ValueError("Research projections require checksum verification")
-    audit = audit_corpus(corpus, verify=True, doc_id=doc_id)
+    audit = audit_corpus(corpus, verify=True, doc_id=doc_id, research_sources_only=True)
     match = [row for row in audit["documents"] if row["doc_id"] == doc_id]
     if len(match) != 1:
         raise ValueError(f"Unknown document ID: {doc_id!r}")
@@ -248,6 +258,17 @@ def open_research_views(corpus: str | Path, doc_id: str, *,
             JOIN research_shuffled_occurrences t ON t.concept_uri=a.target_concept
             WHERE s.occurrence_id<>t.occurrence_id
         """)
+        counts = db.execute("""
+            SELECT count(*), count(DISTINCT occurrence_id), count(concept_uri)
+            FROM research_occurrences
+        """).fetchone()
+        if counts != (row["word_count"], row["word_count"], row["mapped_words"]):
+            raise ValueError(f"Occurrence identity/count mismatch: {doc_id}")
+        assertion_counts = db.execute(
+            "SELECT count(*), count(DISTINCT assertion_id) FROM research_assertions"
+        ).fetchone()
+        if assertion_counts != (row["assertion_count"], row["assertion_count"]):
+            raise ValueError(f"Assertion identity/count mismatch: {doc_id}")
         opened = ResearchViews(db, doc_id, row, seed)
         actual = opened.full_edge_count()
         if row["expected_edges"] is not None and actual != row["expected_edges"]:

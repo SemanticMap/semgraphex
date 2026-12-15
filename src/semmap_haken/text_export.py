@@ -8,35 +8,39 @@ from pathlib import Path
 import shutil
 import tempfile
 
-from .text_corpus import _json, open_corpus, sha256
+from .text_corpus import _json, sha256
+from .text_research import open_research_views
 
 
 def export_prepared(corpus: str | Path, doc_id: str, output: str | Path, *,
                     level: str = 'occurrence', directed: bool = True,
-                    max_edges: int = 2_000_000) -> dict:
+                    max_edges: int = 2_000_000,
+                    max_expanded_edges: int = 10_000_000) -> dict:
     """Distance stays an attribute; adjacency uses sum(1/(1+distance_chars)).
 
     The full provenance/occurrence graph stays in Parquet. PreparedGraph holds
     in-memory selected_edges, so export has a separate explicit memory guard.
     """
-    if level not in {'occurrence', 'concept'} or max_edges < 1:
+    if level not in {'occurrence', 'concept'} or max_edges < 1 or max_expanded_edges < 1:
         raise ValueError('Invalid export level or edge budget')
     destination = Path(output).resolve()
     if destination.exists():
         raise FileExistsError(destination)
-    db = open_corpus(corpus)
+    view = open_research_views(corpus, doc_id)
+    db = view.db
     try:
-        if db.execute('SELECT count(*) FROM documents WHERE doc_id=?', [doc_id]).fetchone()[0] != 1:
-            raise ValueError(f'Unknown document: {doc_id}')
+        if view.full_edge_count() > max_expanded_edges:
+            raise ValueError("Full occurrence expansion exceeds max_expanded_edges; "
+                             "use the compact catalogue concept adapter instead")
         if level == 'occurrence':
-            keys = [r[0] for r in db.execute('SELECT occurrence_id FROM occurrences '
+            keys = [r[0] for r in db.execute('SELECT occurrence_id FROM research_occurrences '
                          'WHERE doc_id=? ORDER BY occurrence_id', [doc_id]).fetchall()]
             import hashlib
             prefix = 'urn:semmap:' + hashlib.sha256(doc_id.encode('utf-8')).hexdigest()
             node_ids = tuple(f'{prefix}:word:{i:012d}' for i in keys)
             source, target = 'source_occurrence_id', 'target_occurrence_id'
         else:
-            keys = [r[0] for r in db.execute('SELECT DISTINCT concept_uri FROM occurrences '
+            keys = [r[0] for r in db.execute('SELECT DISTINCT concept_uri FROM research_occurrences '
                     'WHERE doc_id=? AND concept_uri IS NOT NULL ORDER BY concept_uri',
                     [doc_id]).fetchall()]
             node_ids = tuple(keys)
@@ -46,33 +50,38 @@ def export_prepared(corpus: str | Path, doc_id: str, output: str | Path, *,
                     sum(proximity_weight), count(*), count(DISTINCT assertion_id),
                     min(distance_chars), avg(distance_chars), max(distance_chars),
                     list(DISTINCT assertion_id ORDER BY assertion_id)
-             FROM edges WHERE doc_id=? GROUP BY {source},{target},relation_uri
+             FROM research_expanded_edges WHERE doc_id=? GROUP BY {source},{target},relation_uri
              ORDER BY {source},{target},relation_uri'''
         count = db.execute(f'SELECT count(*) FROM ({query})', [doc_id]).fetchone()[0]
         if count > max_edges:
             raise ValueError(f'{count} typed edges exceed export --max-edges={max_edges}; '
                              'use concept level or raise the budget explicitly')
-        rows = db.execute(query, [doc_id]).fetchall()
+        import numpy as np
+        from scipy import sparse
+        from .graph_build import PreparedGraph, save_prepared_graph
+        index = {key: i for i, key in enumerate(keys)}
+        rr = np.empty(count, dtype=np.int64)
+        cc = np.empty(count, dtype=np.int64)
+        vv = np.empty(count, dtype=np.float64)
+        selected = []
+        histogram = Counter()
+        cursor = db.execute(query, [doc_id])
+        offset = 0
+        while batch := cursor.fetchmany(8192):
+            for a, b, relation, weight, pairs, assertions, minimum, mean, maximum, ids in batch:
+                rr[offset], cc[offset], vv[offset] = index[a], index[b], weight
+                offset += 1
+                histogram[relation.rsplit('/', 1)[-1]] += pairs
+                selected.append({'start_uri': node_ids[index[a]], 'end_uri': node_ids[index[b]],
+                    'relation_uri': relation, 'relation': relation.rsplit('/', 1)[-1],
+                    'aggregate_contribution': weight, 'assertion_count': assertions,
+                    'occurrence_pair_count': pairs, 'assertion_ids': ids,
+                    'min_distance_chars': minimum, 'mean_distance_chars': mean,
+                    'max_distance_chars': maximum, 'dataset': None, 'sources': None, 'license': None})
+        if offset != count:
+            raise ValueError("Export edge count changed")
     finally:
         db.close()
-    import numpy as np
-    from scipy import sparse
-    from .graph_build import PreparedGraph, save_prepared_graph
-    index = {key: i for i, key in enumerate(keys)}
-    rr, cc, vv, selected = [], [], [], []
-    histogram = Counter()
-    for a, b, relation, weight, pairs, assertions, minimum, mean, maximum, ids in rows:
-        i, j = index[a], index[b]
-        rr.append(i)
-        cc.append(j)
-        vv.append(weight)
-        histogram[relation.rsplit('/', 1)[-1]] += pairs
-        selected.append({'start_uri': node_ids[i], 'end_uri': node_ids[j],
-            'relation_uri': relation, 'relation': relation.rsplit('/', 1)[-1],
-            'aggregate_contribution': weight, 'assertion_count': assertions,
-            'occurrence_pair_count': pairs, 'assertion_ids': ids,
-            'min_distance_chars': minimum, 'mean_distance_chars': mean,
-            'max_distance_chars': maximum, 'dataset': None, 'sources': None, 'license': None})
     matrix = sparse.csr_matrix((np.asarray(vv, dtype=np.float64), (rr, cc)),
                                shape=(len(keys), len(keys)), dtype=np.float64)
     if not directed:
@@ -93,7 +102,11 @@ def export_prepared(corpus: str | Path, doc_id: str, output: str | Path, *,
     entry = next(r for r in corpus_manifest['documents'] if r['identity']['doc_id'] == doc_id)
     # Do not let downstream graph algorithms interpret a deliberately capped
     # document's PreparedGraph as a complete ConceptNet occurrence graph.
-    report['source_graph_complete'] = entry.get('graph_complete', True)
+    # source_graph_complete refers ONLY to the archived input. Exported
+    # research edges were reconstructed from verified full compact sources.
+    report['source_graph_complete'] = entry.get('graph_complete')
+    report['research_graph_complete'] = True
+    report['reconstructed_from'] = ['occurrences.parquet', 'assertions.parquet']
     report['source_graph_edges_omitted'] = entry.get('edges_omitted', 0)
     report['source_graph_edge_count_total_expected'] = entry.get(
         'edge_count_total_expected', entry['edge_count'])

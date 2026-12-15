@@ -18,6 +18,11 @@ def _informative_levels(levels: list[list[int]], n: int) -> list[tuple[int, np.n
         blocks = int(np.unique(compact).size)
         if not 1 < blocks < n:  # skip root and identity partitions
             continue
+        # Canonicalize by first occurrence, independent of arbitrary block IDs.
+        _, first = np.unique(compact, return_index=True)
+        remap = np.empty(len(first), dtype=np.int64)
+        remap[np.argsort(first)] = np.arange(len(first))
+        compact = remap[compact]
         signature = tuple(compact.tolist())
         if signature not in seen:
             result.append((index, compact))
