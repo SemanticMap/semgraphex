@@ -474,6 +474,9 @@ def test_joint_colab_notebook_is_pinned_and_python_cells_compile():
     assert "stderr=subprocess.STDOUT" in source
     assert '"--no-build-isolation"' in source
     assert '"-py312-v2"' in source
+    assert '"--no-capture-output"' not in source
+    assert 'PY = [str(MAMBA),"run","-p",str(ENV_ROOT),str(ENV_PY)]' in source
+    assert "pathlib.Path(sys.prefix).resolve()" in source
 
 
 def test_colab_recovers_missing_root_marker_without_touching_source(runs,tmp_path):

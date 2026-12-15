@@ -60,7 +60,10 @@ DuckDB first from conda-forge (`python-duckdb=1.4.3`) with a fallback to
 the exact binary wheel from PyPI, and checks its import and a real SQL
 query. Colab-specific PIP_* settings are not inherited; pip uses explicit
 package indexes for external downloads. Bootstrap subprocess output is
-captured in local logs and printed on failure. Editable installation uses
+captured in local logs and printed on failure. The runner uses portable
+`micromamba run -p PREFIX PREFIX/bin/python` without conda-specific capture
+flags, and checks both Python 3.12 and sys.prefix. The existing v2 prefix
+and RUN_ID are retained; successfully installed packages are reused. Editable installation uses
 preinstalled build requirements without build isolation.
 The notebook records numerical package versions and an explicit conda
 lock when available; the bootstrap executable itself is not pinned.
