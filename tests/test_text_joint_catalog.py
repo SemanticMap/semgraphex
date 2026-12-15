@@ -466,3 +466,52 @@ def test_joint_colab_notebook_is_pinned_and_python_cells_compile():
             assert cell["execution_count"] is None and cell["outputs"]==[]
     assert 'SOURCE_REVISION = "1b1ddcdd154ee4908a931e132cac1c79b3cd70af"' in source
     assert "semmap_haken.text_joint_colab" in source and "cuda_cosine_neighbors" in source
+
+
+def test_colab_recovers_missing_root_marker_without_touching_source(runs,tmp_path):
+    from semmap_haken.text_joint_colab import stage_compact_corpora
+    a,b=runs
+    before=(a/"manifest.json").read_bytes()
+    (a/"COMPLETED").unlink()
+    with pytest.raises(ValueError,match="missing COMPLETED"):
+        stage_compact_corpora(runs,tmp_path/"strict",reserve_bytes=0)
+    roots,identity=stage_compact_corpora(
+        runs,tmp_path/"recovered",workers=2,reserve_bytes=0,
+        allow_missing_root_marker=True)
+    recovered=next(x for x in identity if x["source"]==str(a))
+    assert recovered["source_root_marker_present"] is False
+    assert recovered["verification_scope"]=="compact_research_sources_only"
+    marker=Path(recovered["local_root"])/"COMPLETED"
+    assert json.loads(marker.read_text())["scope"]=="compact_research_sources_only"
+    assert not (a/"COMPLETED").exists()
+    assert (a/"manifest.json").read_bytes()==before
+    assert build_catalogue(roots,tmp_path/"recovered.duckdb")["full_occurrence_edges"]==14
+    assert stage_compact_corpora(runs,tmp_path/"recovered",reserve_bytes=0,
+                                 allow_missing_root_marker=True)[1]==identity
+
+
+@pytest.mark.parametrize("damage",["missing_doc_marker","corrupt_compact","partial_manifest",
+                                    "wrong_run_hash","unsafe_key"])
+def test_colab_recovery_refuses_incomplete_or_corrupt_corpus(runs,tmp_path,damage):
+    from semmap_haken.text_joint_colab import stage_compact_corpora
+    a,_=runs
+    (a/"COMPLETED").unlink()
+    manifest=json.loads((a/"manifest.json").read_text())
+    folder=a/"documents"/manifest["documents"][0]["identity"]["key"]
+    if damage=="missing_doc_marker":
+        (folder/"COMPLETED").unlink()
+    elif damage=="corrupt_compact":
+        (folder/"occurrences.parquet").write_bytes(b"corrupted")
+    elif damage=="partial_manifest":
+        manifest["documents"].pop()
+        (a/"manifest.json").write_text(json.dumps(manifest))
+    elif damage=="wrong_run_hash":
+        (a/"run.json").write_bytes((a/"run.json").read_bytes()+b"\n")
+    else:
+        manifest["documents"][0]["identity"]["key"]="../unsafe"
+        (a/"manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(ValueError):
+        stage_compact_corpora([a],tmp_path/"refused",reserve_bytes=0,
+                              allow_missing_root_marker=True)
+    assert not (a/"COMPLETED").exists()
+    assert not list((tmp_path/"refused").glob("*/COMPLETED"))

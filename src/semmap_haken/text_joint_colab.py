@@ -63,13 +63,62 @@ def _copy_verified(src, dst, digest):
         partial.unlink(missing_ok=True)
 
 
-def stage_compact_corpora(corpora, staging, *, workers=4, reserve_bytes=2**30):
+def _compact_manifest(source, *, allow_missing_root_marker):
+    """Validate the entire declared cohort before staging any file.
+
+    A missing root marker is recoverable only for a complete manifest.
+    The original archive is never published or modified by this reader.
+    """
+    published = (source/"COMPLETED").is_file()
+    if not published and not allow_missing_root_marker:
+        raise ValueError(f"Corpus not published (missing COMPLETED): {source}")
+    run_bytes = (source/"run.json").read_bytes()
+    manifest_bytes = (source/"manifest.json").read_bytes()
+    run_hash = hashlib.sha256(run_bytes).hexdigest()
+    manifest_hash = hashlib.sha256(manifest_bytes).hexdigest()
+    run = json.loads(run_bytes)
+    manifest = json.loads(manifest_bytes)
+    if manifest.get("run_sha256") != run_hash:
+        raise ValueError(f"Corpus run.json hash mismatch: {source}")
+    rows = manifest.get("documents")
+    if not isinstance(rows,list) or not rows:
+        raise ValueError(f"Corpus has no declared documents: {source}")
+    if sorted((r["identity"] for r in rows),key=lambda d:d["doc_id"]) != sorted(
+            run["contract"]["documents"],key=lambda d:d["doc_id"]):
+        raise ValueError(f"Published documents differ from run contract: {source}")
+    ids, keys, texts = set(), set(), set()
+    for entry in rows:
+        identity = entry["identity"]
+        doc_id, key = identity["doc_id"], identity["key"]
+        if (not isinstance(doc_id,str) or not doc_id or
+                key != hashlib.sha256(doc_id.encode("utf-8")).hexdigest()):
+            raise ValueError(f"Invalid or unsafe document key: {source}")
+        text_hash = identity["text_sha256"]
+        if doc_id in ids or key in keys or text_hash in texts:
+            raise ValueError(f"Duplicate document identity or content: {doc_id}")
+        ids.add(doc_id)
+        keys.add(key)
+        texts.add(text_hash)
+        if entry["checksums"].get("text.txt") != text_hash:
+            raise ValueError(f"Text identity mismatch: {doc_id}")
+    if sum(r["edge_count"] for r in rows) != manifest["edge_count"]:
+        raise ValueError("Corpus edge count disagrees with document manifests")
+    return manifest, run_hash, manifest_hash, published
+
+
+def stage_compact_corpora(corpora, staging, *, workers=4, reserve_bytes=2**30,
+                          allow_missing_root_marker=False):
     """Stable content-keyed local paths, safe across a lost Colab runtime.
 
     Keep original manifests unmodified. Raw archived edge files are NOT
     staged. These compact mirrors support the joint catalogue, not legacy
-    archive readers that expect every original Parquet file.
+    archive readers that expect every original Parquet file. With explicit
+    opt-in, a complete but unpublished root manifest can be recovered into
+    a verified local compact mirror. Per-document completion markers are
+    still mandatory. The original source is read-only.
     """
+    if type(allow_missing_root_marker) is not bool:
+        raise ValueError("allow_missing_root_marker must be boolean")
     if workers<1 or reserve_bytes<0:
         raise ValueError("Invalid staging resources")
     staging=Path(staging).resolve()
@@ -82,17 +131,20 @@ def stage_compact_corpora(corpora, staging, *, workers=4, reserve_bytes=2**30):
     for source in sorted({Path(x).resolve(strict=True) for x in corpora}):
         if staging.is_relative_to(source) or source.is_relative_to(staging):
             raise ValueError("Staging and original corpus roots must be disjoint")
-        audit=audit_corpus(source,verify=False)
-        manifest_hash=sha256(source/"manifest.json")
-        manifest=json.loads((source/"manifest.json").read_text())
-        run_hash=audit["run_sha256"]
+        manifest,run_hash,manifest_hash,published = _compact_manifest(
+            source,allow_missing_root_marker=allow_missing_root_marker)
+        if not published:
+            print(f"[stage] Root COMPLETED missing: {source}; "
+                  f"checking all {len(manifest['documents'])} compact documents",flush=True)
         if run_hash in seen:
             raise ValueError("Duplicate corpus run")
         seen.add(run_hash)
         root=staging/(run_hash+"-"+manifest_hash[:24])
         roots.append(root)
         identities.append(dict(source=str(source),run_sha256=run_hash,
-                               manifest_sha256=manifest_hash,local_root=str(root)))
+                               manifest_sha256=manifest_hash,local_root=str(root),
+                               source_root_marker_present=published,
+                               verification_scope="compact_research_sources_only"))
         # Copy per-document sources before publishing the root marker.
         for entry in manifest["documents"]:
             key=entry["identity"]["key"]
@@ -111,7 +163,7 @@ def stage_compact_corpora(corpora, staging, *, workers=4, reserve_bytes=2**30):
                 files.append((name,digest))
             jobs.append((a,b,files))
         publications.append((source,root,run_hash,manifest_hash,
-                             sha256(source/"COMPLETED")))
+                             sha256(source/"COMPLETED") if published else None))
     if not roots:
         raise ValueError("No published corpora selected")
     # Conservative disk preflight, without inspecting huge archive parts.
@@ -136,10 +188,28 @@ def stage_compact_corpora(corpora, staging, *, workers=4, reserve_bytes=2**30):
                 print(f"[stage] {i}/{len(jobs)} documents; copied {copied/2**20:.1f} MiB",
                       flush=True)
     for source,root,run_hash,manifest_hash,marker_hash in publications:
+        if sha256(source/"run.json")!=run_hash or sha256(source/"manifest.json")!=manifest_hash:
+            raise ValueError(f"Source manifest changed during staging: {source}")
         _copy_verified(source/"run.json",root/"run.json",run_hash)
         _copy_verified(source/"manifest.json",root/"manifest.json",manifest_hash)
-        _copy_verified(source/"COMPLETED",root/"COMPLETED",marker_hash)
-        audit_corpus(root,verify=True,research_sources_only=True)
+        # This marker belongs to the compact LOCAL mirror, not the original
+        # edge archive. Remove it if the full compact audit fails.
+        marker=root/"COMPLETED"
+        try:
+            if marker_hash is None:
+                _json_atomic(marker,{"scope":"compact_research_sources_only",
+                                     "source_root_marker_present":False,
+                                     "run_sha256":run_hash,
+                                     "manifest_sha256":manifest_hash})
+            else:
+                _copy_verified(source/"COMPLETED",marker,marker_hash)
+            result=audit_corpus(root,verify=True,research_sources_only=True)
+        except BaseException:
+            marker.unlink(missing_ok=True)
+            raise
+        if marker_hash is None:
+            print(f"[stage] Recovered verified compact corpus: "
+                  f"{result['total_documents']} documents; original unchanged",flush=True)
     return roots,identities
 
 
@@ -192,6 +262,8 @@ def _settings(raw):
         raise ValueError("Invalid scope")
     if s["device"] not in ("cpu","cuda"):
         raise ValueError("Use explicit CPU or CUDA")
+    if type(s.get("allow_missing_root_marker",False)) is not bool:
+        raise ValueError("allow_missing_root_marker must be boolean")
     for field in ("max_vertices","max_edges","max_candidate_pairs","max_comparisons"):
         if type(s[field]) is not int or s[field]<1:
             raise ValueError(f"Invalid {field}")
@@ -237,7 +309,8 @@ def prepare(raw):
     if work.is_relative_to(Path(s["drive_root"]).resolve()):
         raise ValueError("Local scratch must be outside Drive result storage")
     roots,source_identity=stage_compact_corpora(
-        s["corpora"],work/"sources",workers=min(6,_available_cpus()))
+        s["corpora"],work/"sources",workers=min(6,_available_cpus()),
+        allow_missing_root_marker=s.get("allow_missing_root_marker",False))
     request={"settings":s,"revision":_git_revision(),"sources":source_identity}
     runtime=_runtime(s)
     # This directory is reserved for the existing Drive snapshot writer.
