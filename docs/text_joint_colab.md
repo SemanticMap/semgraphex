@@ -2,7 +2,7 @@
 
 Open notebooks/23_text_joint_multiscale_t4_l4_colab.ipynb in Google Colab.
 Select GPU (T4/L4) and Run all. First cell is the complete user configuration.
-The executable source is pinned to 1b1ddcdd154ee4908a931e132cac1c79b3cd70af.
+The executable source is pinned to 2aeab25daf54a7d92d70a65dbfc078c8660027d0.
 
 Default PILOT selects up to three length-stratified documents and their
 combined graph, two networks (ConceptNet and independent lexical
@@ -19,6 +19,17 @@ edges or concept_edges archives. Existing compact staged files are reused
 after checksum verification. The mirror retains original manifests but
 is intended for the catalogue and compact research readers, not archive
 readers that require all edge parts.
+
+For a missing source-root `COMPLETED`, the notebook defaults to
+`ALLOW_MISSING_ROOT_MARKER=True`. The launcher verifies that the entire root
+manifest matches the run contract, that document identities are unique and
+safe, that each document has its own completion marker and matching
+manifest, and that staged text/occurrences/assertions match the declared
+SHA-256 digests. It then admits only the verified compact local mirror;
+no source marker is written and no archived edge files are verified.
+A partial or corrupt compact corpus is refused. The new default RUN_ID
+`joint-t4l4-pilot-02` avoids colliding with older frozen revision/settings.
+For subsequent recovery use the same new RUN_ID and AUTO.
 
 The local DuckDB catalogue and launch plan are frozen and saved to Drive
 before fitting. Experiment snapshots use the existing joint Drive

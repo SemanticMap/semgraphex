@@ -464,7 +464,9 @@ def test_joint_colab_notebook_is_pinned_and_python_cells_compile():
         if cell["cell_type"]=="code":
             ast.parse("".join(cell["source"]))
             assert cell["execution_count"] is None and cell["outputs"]==[]
-    assert 'SOURCE_REVISION = "1b1ddcdd154ee4908a931e132cac1c79b3cd70af"' in source
+    assert 'SOURCE_REVISION = "2aeab25daf54a7d92d70a65dbfc078c8660027d0"' in source
+    assert 'ALLOW_MISSING_ROOT_MARKER = True' in source
+    assert '"allow_missing_root_marker": ALLOW_MISSING_ROOT_MARKER' in source
     assert "semmap_haken.text_joint_colab" in source and "cuda_cosine_neighbors" in source
 
 
