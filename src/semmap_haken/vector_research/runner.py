@@ -1,7 +1,6 @@
 """Stage A orchestration with bounded processes, immutable identity and Drive resume."""
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import ExitStack
-from dataclasses import asdict
 import multiprocessing as mp
 import os
 from pathlib import Path
@@ -17,7 +16,7 @@ from .artifacts import (fingerprint, sha, read_json, write_json, verify_stage,
 from .config import CountConfig
 from .corpus import (audit_catalogue, split_documents, export_corpus,
                      normalize_document, build_vocabulary)
-from .counts import expected_pairs, cuda_info, count_document, aggregate_train
+from .counts import expected_pairs, cuda_info, count_document, aggregate_train, unique_pairs
 from ..hypothesis.runner import _available_cpus, _available_memory_bytes, _git_revision
 from ..text_joint_drive import JointDriveSync, _drive_writer
 
@@ -46,6 +45,15 @@ def resource_plan(workers="auto", device="auto", chunk_pairs=500_000):
     if gpu["available"]:
         chunk_pairs=min(chunk_pairs,max(1,int(gpu["free_bytes"]*0.35)//128))
     chunk_pairs=min(chunk_pairs,max(1,sql_mb*2**20//256))
+    if gpu["available"]:
+        fixture=np.array([0,2,1,-1,0,2,2,1,0],dtype=np.int64)
+        for lag in (1,3):
+            cpu=list(unique_pairs(fixture,lag,3,4,"cpu"))
+            gpu_result=list(unique_pairs(fixture,lag,3,4,"cuda"))
+            if len(cpu)!=len(gpu_result) or any(not np.array_equal(a,b) or not np.array_equal(c,d)
+                    for (a,c,_),(b,d,_) in zip(cpu,gpu_result)):
+                raise RuntimeError("CUDA integer pair reduction differs from CPU reference")
+        gpu["integer_parity_preflight"]=True
     return dict(cpus=cpus,available_ram_bytes=available,workers=workers,
                 worker_sql_mb=sql_mb,aggregate_sql_mb=aggregate_mb,
                 csr_budget_bytes=int(available*0.5),chunk_pairs=chunk_pairs,
@@ -258,11 +266,9 @@ def run_stage_a(catalogue, output, *, config=CountConfig(), groups=None,
         checkpoint("counts",len(train),len(train))
         backend_pairs={}
         per_lag=[0]*config.max_lag
-        count_manifests=[]
         for d in train:
             target=_doc_dir(output,"counts",d)
             m=verify_stage(target,count_ids[d["document_key"]])
-            count_manifests.append(m)
             for k,n in m["metadata"]["backend_pairs"].items():
                 backend_pairs[k]=backend_pairs.get(k,0)+n
             for i,n in enumerate(m["metadata"]["lag_totals"]):

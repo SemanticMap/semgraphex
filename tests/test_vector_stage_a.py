@@ -12,7 +12,6 @@ from semmap_haken.text_corpus_catalog import build_catalogue
 from semmap_haken.text_independent_graph import load_independent_text_graph
 from semmap_haken.vector_research.artifacts import sha
 from semmap_haken.vector_research.config import CountConfig
-from semmap_haken.vector_research.corpus import build_vocabulary, sql_connect, copy_query
 from semmap_haken.vector_research.runner import run_stage_a,verify_run
 
 
@@ -65,7 +64,6 @@ def test_grouped_train_vocab_no_test_leakage(runs,tmp_path):
         splits=db.execute("SELECT document_key,split FROM read_parquet(?)",
                           [str(out/"corpus"/"splits.parquet")]).fetchall()
         train=[k for k,s in splits if s=="train"]
-        db.execute("ATTACH ? AS cat (READ_ONLY)",[str(cat)]) if False else None
         vocab=set(r[0] for r in db.execute("SELECT lemma FROM read_parquet(?)",
                        [str(out/"vocabulary"/"vocabulary.parquet")]).fetchall())
     from semmap_haken.vector_research.artifacts import fingerprint
@@ -101,3 +99,43 @@ def test_budget_fail_before_run(runs,tmp_path):
         run_stage_a(cat,tmp_path/"bad",config=CountConfig(fractions=(1.,0.,0.),min_count=1),
                     max_candidate_pairs=1,workers=1,device="cpu")
     assert not (tmp_path/"bad").exists()
+
+
+def test_resume_from_verified_document_shards(runs,tmp_path):
+    import shutil
+    from semmap_haken.vector_research.artifacts import fingerprint
+    cat=tmp_path/"joint.duckdb"
+    build_catalogue(runs,cat,threads=1)
+    out=tmp_path/"partial"
+    cfg=CountConfig(fractions=(1.,0.,0.),min_count=1,window=2,max_lag=3)
+    result=run_stage_a(cat,out,config=cfg,workers=1,device="cpu",chunk_pairs=2)
+    old=sparse.load_npz(out/"matrices"/"X_train.npz")
+    # Simulate a runtime lost just before matrix publication.
+    (out/"COMPLETED").unlink()
+    shutil.rmtree(out/"matrices")
+    counts_before={p.name:sha(p/"manifest.json") for p in (out/"counts").iterdir()}
+    resumed=run_stage_a(cat,out,config=cfg,workers=2,device="cpu",chunk_pairs=1,resume=True)
+    assert (old!=sparse.load_npz(out/"matrices"/"X_train.npz")).nnz==0
+    assert resumed["lag_totals"]==result["lag_totals"]
+    assert counts_before=={p.name:sha(p/"manifest.json") for p in (out/"counts").iterdir()}
+
+
+def test_test_only_lexeme_never_enters_train_vocab(database,tmp_path):
+    from semmap_haken.vector_research.artifacts import fingerprint
+    order=sorted(["g1","g2","g3"],key=lambda g:(fingerprint([42,g]),g))
+    words={order[0]:"trainunique",order[1]:"validationunique",order[2]:"testunique"}
+    corpus=tmp_path/"corpus"
+    make_run(database,corpus,[Document(g,"cat "+words[g]+" cat") for g in order])
+    cat=tmp_path/"catalogue.duckdb"
+    build_catalogue([corpus],cat,threads=1)
+    with duckdb.connect(str(cat),read_only=True) as db:
+        groups=dict(db.execute("SELECT document_key,doc_id FROM documents_all").fetchall())
+    out=tmp_path/"out"
+    run_stage_a(cat,out,config=CountConfig(min_count=1,window=2,max_lag=2),
+                groups=groups,workers=1,device="cpu",chunk_pairs=1)
+    with duckdb.connect() as db:
+        terms={r[0] for r in db.execute("SELECT lemma FROM read_parquet(?)",
+                  [str(out/"vocabulary"/"vocabulary.parquet")]).fetchall()}
+    assert "trainunique" in terms
+    assert "validationunique" not in terms
+    assert "testunique" not in terms
