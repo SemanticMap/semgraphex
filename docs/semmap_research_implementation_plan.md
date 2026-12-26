@@ -4,6 +4,8 @@
 
 База разработки: [PR #29](https://github.com/SemanticMap/semgraphex/pull/29), ветка feature/text-corpus-joint-catalog, ревизия 2b2d7a4fc14f5f3f24188757a174b32964370c93. PR остаётся открытым. Настоящий документ продолжает [text_multiscale_research_roadmap.md](text_multiscale_research_roadmap.md) и [text_joint_catalog.md](text_joint_catalog.md), а не заменяет их контракты. Старые H1–H6 в [AGENTS.md](../AGENTS.md) относятся к Haken-coarsening; ниже D-H1–D-H4 — гипотезы диссертационного плана, E1–E4 — следующий векторно-динамический эксперимент. Не смешивать одноимённые гипотезы.
 
+**Операционная спецификация следующего опыта:** [SVD–Wishart–nSBM–PF/VAMP: пошаговый план по модулям, тестам и артефактам](svd_vector_dynamics_implementation_plan.md). Она уточняет этапы P0–P6, фиксирует параметры пилота и имеет приоритет над прежними иллюстративными настройками для этого опыта. P7 остаётся отдельной задачей.
+
 ## 0. Научная цель и границы
 
 Центральная гипотеза: большие семантические сети обладают многоуровневой организацией, проявляющейся в существовании воспроизводимых структурных уровней, сохраняющихся при изменении масштаба сети.
@@ -128,7 +130,7 @@ DoD P0: аудит всех доступных документов, сквоз�
 ### P1.1. Общая матрица co-occurrence
 
 - [ ] Выделить из text_independent_graph.py нормализацию и bounded within-document positional join в общий внутренний helper (без изменения старого результата). Сначала хранить per-document pair counts, затем агрегировать split/train/validation/test по независимым группам. Предпочитать offset-join для lag=1..w; не материализовывать декартово произведение повторов ConceptNet.
-- [ ] Основное представление X: строки target term, столбцы context term, w=5 (пилот), симметричное окно, вес 1/distance; сравнения window=10/20, unit count, ordered contexts и при наличии dependency contexts. Сохранять ordered source counts отдельно; X_ij = forward weighted count + transposed contribution при симметризации, диагональ удваивается корректно. Для count-only forward проверка sum_d sum_{k=1..w} max(0,L_d−k) до фильтрации; для symmetric weighted — удвоенный взвешенный аналог. Отдельно учесть отброшенную массу при min_count/OOV.
+- [ ] Основное представление X: строки target term, столбцы context term, w=5 (пилот), исходные directed unit-count пары как у Colab 23, симметричное X=C+Cᵀ; сравнения window=20, вес 1/distance, ordered contexts и при наличии dependency contexts. Сохранять ordered source counts отдельно; X_ij = forward weighted count + transposed contribution при симметризации, диагональ удваивается корректно. Для count-only forward проверка sum_d sum_{k=1..w} max(0,L_d−k) до фильтрации; для symmetric weighted — удвоенный взвешенный аналог. Отдельно учесть отброшенную массу при min_count/OOV.
 - [ ] Лексические исходные directed graphs строить на всех пригодных tokens через существующий loader или адаптер к агрегированным статистикам; не использовать kNN граф как исходные co-occurrence данные. Частота, количество различных пар и число документов — три разные величины.
 - [ ] Хранить CSR (индексы, indptr, values) с coalesced sorted duplicates, shape, dtype, marginals, nnz, SHA, документы/окно/weight policy. Integer counts аккумулировать int64/HUGEINT с проверкой overflow, weighted float64. Запрет dense |V|². Если требуется out-of-core, сохранять локальные sorted Parquet shards по row bucket; объединять суммы до глобальной PPMI, не усреднять PMI отдельных документов.
 - [ ] Ресурсный preflight: число candidate pairs O(w·tokens), прогноз nnz, объём CSR и solver workspace; ограничение на локальный scratch, SQL memory/threads, пакетное построение. Если невозможно построить полный граф заданного представления — new explicitly sampled graph, а не скрытый prefix; отдельно помечать exploratory subset.
@@ -215,7 +217,7 @@ DoD P3: E1/E2/D-H1/D-H2 оценены раздельно с uncertainty, covera
 
 ### P4.2. Наблюдаемые направленные переходы
 
-- [ ] Из train token stream сформировать C_lag(i,j) при лаге ℓ={1,2,5,10}, без cross-document, с учётом OOV и валидных consecutive positions; normalizing/smoothing/backoff определить на train/validation. Не удалять OOV и затем считать соседними ранее несоседние токены. Сохранять lag counts и coverage. Для необратимого оператора использовать VAMP/singular subspaces между source и target measures, не искусственно symmetrize. Stationary π, если идентифицируема и применима; иначе эмпирические endpoint measures, отдельная постановка.
+- [ ] Из train token stream сформировать C_lag(i,j) при лаге ℓ={1,2,4,8,16,32,64}, без cross-document, с учётом OOV и валидных consecutive positions; normalizing/smoothing/backoff определить на train/validation. Не удалять OOV и затем считать соседними ранее несоседние токены. Сохранять lag counts и coverage. Для необратимого оператора использовать VAMP/singular subspaces между source и target measures, не искусственно symmetrize. Stationary π, если идентифицируема и применима; иначе эмпирические endpoint measures, отдельная постановка.
 - [ ] Проверить Chapman–Kolmogorov: сравнить P(ℓ) с P(1)^ℓ на train/validation/test с CI по документам. Это проверка марковского приближения, а не аксиома. Held-out прогноз оценить log loss/bits per transition, MRR/Recall с фиксированным risk set и baseline unigram/flat Markov. Нулевая вероятность на test — учтённый loss или заранее определённый backoff, не исключение события.
 
 ### P4.3. Проекция на блоки
@@ -306,13 +308,13 @@ YAML example (схема-предложение, не существующий �
     corpus: {catalogue_env: SEMMAP_CATALOGUE, verify_sources: true}
     split: {unit: document_group, fractions: [0.6, 0.2, 0.2], seed: 42}
     vocabulary: {unit: lemma, min_count: 5, stopwords: keep, primary_window: 5}
-    cooccurrence: {direction: symmetric, weighting: inverse_distance}
-    svd: {transform: ppmi, context_beta: 1.0, shift: 1, rank: 100, alpha: 0.5}
+    cooccurrence: {direction: symmetric, weighting: unit}
+    svd: {transform: ppmi, context_beta: 0.75, shift: 1, rank: 100, alpha: 0.5}
     geometry: {metric: chord, k_graph: 20, neighbor_rule: union}
     wishart: {k_grid: [2, 3, 4, 5, 10]}
     nsbm: {restarts: 10, null_replicates: 99}
     stability: {document_refits: 20, p_grid: [0.25, 0.5, 0.75]}
-    dynamics: {lags: [1, 2, 5, 10], steps: [2, 5, 10, 20]}
+    dynamics: {lags: [1, 2, 4, 8, 16, 32, 64], steps: [1, 2, 4, 8, 16, 32, 64, 128]}
     inference: {alpha: 0.05, multiplicity: holm, primary_metrics: preregister}
     resources: {device: auto, max_ram_fraction: 0.65, sql_threads: 4}
 
