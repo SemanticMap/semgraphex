@@ -11,7 +11,6 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
-from urllib.parse import quote
 
 import numpy as np
 
@@ -19,13 +18,9 @@ from .hypothesis.graph import TypedGraph
 from .hypothesis.observation import ObservationSupport
 from .text_joint_views import CorpusGraphInput
 from .text_corpus import sha256
+from .text_lexical import NORMALIZED_WORD_SQL, lexeme_uri
 
 RELATION = "/r/TextCooccursBefore"
-
-
-def lexeme_uri(word: str) -> str:
-    """An independent lexical identity, not a ConceptNet concept URI."""
-    return "urn:semmap:lexeme:" + quote(word, safe="")
 
 
 def load_independent_text_graph(catalogue, *, document_key=None,
@@ -112,8 +107,7 @@ def _load_verified_text_graph(db, catalogue_sha256, *, document_key=None,
             SELECT f.document_key,
                    row_number() OVER (PARTITION BY f.document_key
                                       ORDER BY {position_order})-1 AS pos,
-                   lower(nfc_normalize(coalesce(nullif(trim(o.lemma), ''),
-                                                trim(o.surface)))) AS word
+                   {NORMALIZED_WORD_SQL} AS word
             FROM read_parquet(?, filename=true) o
             JOIN parquet_files f ON o.filename=f.path
             WHERE f.file_name='occurrences.parquet'
