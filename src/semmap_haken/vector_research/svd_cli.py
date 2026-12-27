@@ -30,6 +30,8 @@ def main(argv=None):
     p.add_argument("--orthogonality-tol",type=float,default=5e-4)
     p.add_argument("--threads",default="auto")
     p.add_argument("--device",choices=("auto","cpu","cuda"),default="auto")
+    p.add_argument("--audit-device",choices=("auto","cpu","cuda"),default="auto")
+    p.add_argument("--pipeline",choices=("auto","on","off"),default="auto")
     p.add_argument("--resume",action="store_true")
     p.add_argument("--verify-only",action="store_true")
     a=p.parse_args(argv)
@@ -45,9 +47,10 @@ def main(argv=None):
                 mode_residual_tol=a.mode_residual_tol,orthogonality_tol=a.orthogonality_tol)
     report=run_stage_b(a.stage_a,a.output,stage_a_drive=a.stage_a_drive,
             input_cache=a.input_cache,drive_run_dir=a.drive_run_dir,config=c,
-            device=a.device,threads=a.threads,resume=a.resume)
+            device=a.device,threads=a.threads,resume=a.resume,
+            audit_device=a.audit_device,pipeline=a.pipeline)
     summary=dict(data_status=report["data_status"],evidence_status=report["evidence_status"],
-                 matrix_shape=report["matrix_shape"],backend=report["backend"],
+                 matrix_shape=report["matrix_shape"],backend=report["backend"],pipeline=report.get("pipeline"),
                  wall_seconds=report["wall_seconds"],cpu_peak_rss_bytes=report["cpu_peak_rss_bytes"],
                  variants={key:dict(ppmi=v["ppmi"],primary_embedding=v["primary_embedding"],
                     factor_audit={k:x for k,x in v["factor_audit"].items() if not k.startswith("per_mode_")},
