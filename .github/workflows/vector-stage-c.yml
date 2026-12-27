@@ -1,0 +1,67 @@
+name: Vector Stage C
+on:
+  push:
+    branches: [feature/vector-hierarchy-pilot]
+  pull_request:
+    paths:
+      - 'src/semmap_haken/vector_research/**'
+      - 'src/semmap_haken/wishart_cluster.py'
+      - 'tests/test_vector_*.py'
+      - 'notebooks/26_vector_hierarchy_colab.ipynb'
+      - '.github/workflows/vector-stage-c.yml'
+permissions:
+  contents: read
+concurrency:
+  group: vector-stage-c-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  cpu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.12', '3.13']
+    env:
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: python -m pip install -e '.[text,dev]'
+      - name: Fetch fixture stopwords
+        run: |
+          for i in 1 2 3; do
+            python -c "import nltk; assert nltk.download('stopwords',quiet=True,raise_on_error=True)" && exit 0
+            sleep 3
+          done
+          exit 1
+      - run: python -m compileall -q src/semmap_haken/vector_research src/semmap_haken/wishart_cluster.py
+      - run: python -m pytest -q tests/test_vector_hierarchy.py tests/test_vector_stage_c.py tests/test_vector_counts.py tests/test_vector_svd.py
+  real-graph-tool:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      TEST_GRAPH_TOOL_PYTHON: /usr/bin/python3
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-graph-tool
+      - run: /usr/bin/python3 -c 'import graph_tool.all as gt; print(gt.__version__)'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -e '.[text,dev]'
+      - name: Fetch fixture stopwords
+        run: |
+          for i in 1 2 3; do
+            python -c "import nltk; assert nltk.download('stopwords',quiet=True,raise_on_error=True)" && exit 0
+            sleep 3
+          done
+          exit 1
+      - run: python -m pytest -q tests/test_vector_sbm_real.py tests/test_vector_stage_c.py::test_stage_c_real_graph_tool

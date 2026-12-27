@@ -19,7 +19,7 @@ from sklearn.metrics import adjusted_rand_score
 
 from .artifacts import fingerprint,sha,read_json,write_json,verify_stage,stage_directory,local_writer
 from .hierarchy_config import HierarchyConfig,variant_key
-from .hierarchy_input import prepare_inputs,load_vocabulary,read_word_variant
+from .hierarchy_input import prepare_inputs,load_vocabulary,read_word_variant,weak_projection_diagnostics
 from .geometry import exact_knn,union_affinity,text_graph
 from .partitions import noise_singletons,recursive_wishart,wishart_sweep,direct_lineages
 from .hierarchy_export import export_population,export_analysis
@@ -311,6 +311,14 @@ def run_stage_c(stage_a,stage_b,output,*,stage_a_drive=None,stage_b_drive=None,i
                     np.save(work/"matrix_ids.npy",ids,allow_pickle=False)
                     export_population(work,records,masks,norms,ids,config.keys,frequency,
                                       runtime["threads"],runtime["sql_memory_mb"])
+                    # Reuse the existing factors for row-wise diagnostics. Only
+                    # the primary rank/alpha for each configured beta is audited.
+                    weak={}
+                    for variant in config.variants:
+                        if variant[1:]==config.primary[1:]:
+                            key=variant_key(*variant)
+                            weak[key]=weak_projection_diagnostics(b,variant,norms[key],masks[key],records)
+                    write_json(work/"weak_projection_diagnostics.json",weak)
                     meta.update(population)
             checkpoint("population")
             print(f"[C] common={len(ids):,}/{n:,}; backend={backend}; CPU={runtime['threads']}",flush=True)

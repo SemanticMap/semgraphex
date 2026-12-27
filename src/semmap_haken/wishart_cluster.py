@@ -175,7 +175,7 @@ def wishart_cluster(
     active = labels >= 0
     size = np.bincount(labels[active], minlength=next_cluster)
     mass = np.bincount(labels[active], weights=weights[active], minlength=next_cluster)
-    keep = size >= min_cluster_size
+    keep = (size > 0) & (size >= min_cluster_size)
     if min_cluster_mass is not None:
         keep &= mass >= min_cluster_mass
     surviving = np.flatnonzero(keep)

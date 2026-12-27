@@ -1,5 +1,5 @@
 """Read-only verified inputs from completed A/B; no re-tokenization or SVD."""
-import os
+import shutil
 from pathlib import Path
 import numpy as np
 from scipy import sparse
@@ -30,6 +30,9 @@ def prepare_b_input(local,drive,cache):
     target=cache/digest
     with local_writer(target):
         if not target.exists():
+            needed=sum(int(v["size"]) for v in snap["files"].values())
+            if shutil.disk_usage(cache).free<needed+128*2**20:
+                raise OSError("Insufficient SSD space for Stage B restore")
             JointDriveSync(target,drive).restore()
         report=verify_b(target)
         if sha(target/"manifest.json")!=digest:
@@ -101,3 +104,50 @@ def read_word_variant(root,variant,rtol):
         unsupported=int((~support).sum()),near_zero=int((support & ~valid).sum()),
         valid=int(valid.sum()),threshold_sensitivity={str(t):int((support & (norm<t*median)).sum())
              for t in (1e-8,1e-6,1e-4)})
+
+
+def weak_projection_diagnostics(root,variant,norm,valid,records,limit=20):
+    """Sample actual row projections; inspect small bipartite blocks of excluded IDs."""
+    from scipy.sparse.csgraph import connected_components
+    beta,d,alpha=variant
+    key=beta_key(beta)
+    with np.load(Path(root)/"factors"/key/"svd_factors.npz",allow_pickle=False) as f:
+        U=f["U"][:,:d].astype(np.float64);s=f["s"][:d].astype(np.float64)
+        Vt=f["Vt"][:d].astype(np.float64)
+        cutoff=float(f["s"][-1])
+    M=sparse.load_npz(Path(root)/"ppmi"/key/"ppmi.npz")
+    excluded=np.flatnonzero(~valid)[:100]
+    selected=np.unique(np.r_[excluded,np.argsort(norm,kind="stable")[:limit]])
+    R=M[selected].astype(np.float64)
+    e=np.asarray(R.power(2).sum(axis=1)).ravel()
+    z=R@Vt.T
+    z_hat=U[selected]*s
+    rows=[]
+    for j,k in enumerate(selected):
+        cols=M[k].indices
+        rows.append(dict(matrix_id=int(k),lemma=records[k][2],train_count=int(records[k][4]),
+                         valid=bool(valid[k]),norm=float(norm[k]),ppmi_nnz=int(len(cols)),
+                         rho=float(np.sum(z[j]**2)/e[j]) if e[j]>0 else None,
+                         local_error=float(np.linalg.norm(z[j]-z_hat[j])/np.sqrt(e[j])) if e[j]>0 else None,
+                         contexts=[records[c][2] for c in cols[:12]],
+                         context_list_truncated=bool(len(cols)>12)))
+    if len(excluded):
+        B=M.astype(bool).astype(np.int8)
+        G=sparse.bmat([[None,B],[B.T,None]],format="csr")
+        count,labels=connected_components(G,directed=False)
+        del B,G
+        n=M.shape[0]
+        sizes_word=np.bincount(labels[:n],minlength=count)
+        sizes_ctx=np.bincount(labels[n:],minlength=count)
+        by_id={row["matrix_id"]:row for row in rows}
+        for k in excluded:
+            label=labels[k]
+            row=by_id[int(k)]
+            row.update(component_words=int(sizes_word[label]),component_contexts=int(sizes_ctx[label]),
+                       global_last_retained_sigma=cutoff)
+            if 0<sizes_word[label]<=512 and 0<sizes_ctx[label]<=512:
+                rr=np.flatnonzero(labels[:n]==label);cc=np.flatnonzero(labels[n:]==label)
+                sig=np.linalg.svd(M[rr][:,cc].toarray().astype(np.float64),compute_uv=False)
+                row["local_sigma_max"]=float(sig[0]) if len(sig) else 0.
+    return dict(sample=rows,excluded_sample_limit=100,
+                scope="direct sparse projection of weakest/excluded rows; no new fit")
