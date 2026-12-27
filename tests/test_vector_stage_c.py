@@ -72,13 +72,18 @@ def test_stage_c_cpu_outputs_and_drive_resume(ready,tmp_path):
 
 
 def test_stage_c_partial_resume(ready,tmp_path):
+    from dataclasses import replace
     a,b,*_=ready
     out=tmp_path/"partial"
-    r=run_stage_c(a,b,out,config=config(),device="cpu",threads=1,batch_size=2)
+    c=replace(config(),raw_ppmi=True,neighbor_rule="mutual")
+    r=run_stage_c(a,b,out,config=c,device="cpu",threads=1,batch_size=2)
+    assert r["geometry"]["raw_ppmi"]["knn"]["algorithm"]=="sparse_tiled_products"
+    assert r["wishart"]["raw_ppmi"]["recursive"]=={}
+    assert r["geometry"]["b0p75_d2_a0p5"]["graphs"]["2"]["neighbor_rule"]=="mutual"
     checksum=sha(out/"geometry/b0p75_d2_a0p5/indices.npy")
     (out/"COMPLETED").unlink()
     shutil.rmtree(out/"analysis")
-    result=run_stage_c(a,b,out,config=config(),device="cpu",threads=1,batch_size=3,resume=True)
+    result=run_stage_c(a,b,out,config=c,device="cpu",threads=1,batch_size=3,resume=True)
     assert result["population"]==r["population"]
     assert sha(out/"geometry/b0p75_d2_a0p5/indices.npy")==checksum
 

@@ -50,6 +50,9 @@ def test_tiled_exact_knn_stable_ties_and_union():
     assert (H!=H.T).nnz==0
     assert np.all(H.data>0)
     assert g["reciprocity"]<=1
+    mutual,_,gm=union_affinity(i,d,2,rule="mutual")
+    assert gm["edges"]<=g["edges"] and (mutual!=mutual.T).nnz==0
+    assert gm["arcs"]==g["arcs"]
     with pytest.raises(ValueError):
         exact_knn(np.r_[x,[[0,0]]],2)
 

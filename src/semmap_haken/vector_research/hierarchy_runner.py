@@ -21,7 +21,7 @@ from .artifacts import fingerprint,sha,read_json,write_json,verify_stage,stage_d
 from .hierarchy_config import HierarchyConfig,variant_key
 from .hierarchy_input import prepare_inputs,load_vocabulary,read_word_variant,weak_projection_diagnostics
 from .geometry import exact_knn,union_affinity,text_graph
-from .partitions import noise_singletons,recursive_wishart,wishart_sweep,direct_lineages
+from .partitions import noise_singletons,recursive_wishart,wishart_sweep,direct_lineages,block_statistics
 from .hierarchy_export import export_population,export_analysis
 from .svd_config import beta_key
 from .svd_input import verify_a_projection
@@ -130,11 +130,13 @@ def runtime_plan(source,config,threads,device,batch_size,sbm_workers):
         if device=="cuda":
             raise MemoryError("Insufficient free VRAM for exact kNN")
         backend="cpu"
+    gpu_budget=min(4*2**30,int(gpu.get("free_bytes",0)*.35)) if backend=="cuda" else 0
     # CPU-only exact sparse/dense query tiles remain bounded. Wishart workers
     # are spawn processes mapping the same neighbor arrays, not forked CUDA.
     wishart_workers=max(1,min(threads,len(config.wishart_ks),max(1,int((ram-estimate)*.5)//(256*2**20))))
     return dict(backend=backend,requested_device=device,threads=threads,available_cpus=cpus,
                 available_ram_bytes=ram,estimated_cpu_bytes=int(estimate),tile_budget_bytes=int(budget),
+                gpu_tile_budget_bytes=int(gpu_budget),
                 query_batch_size=batch_size,wishart_workers=wishart_workers,sbm_workers=sbm_workers,gpu=gpu,
                 sql_memory_mb=max(128,min(2048,int(ram*.15/2**20))))
 
@@ -149,13 +151,18 @@ def _save_wishart(work,key,geom,unit,freq,config,runtime,neighbors):
     if unit is not None:
         for mode in config.recursive_modes:
             result=recursive_wishart(unit,freq,direct[config.primary_wishart_k][0],config,mode,neighbors)
+            native_radii=[]
             for i,(level,raw) in enumerate(zip(result["levels"],result["raw_levels"])):
                 arrays[f"{mode}_level_{i}"]=level;arrays[f"{mode}_raw_{i}"]=raw
+                stats=block_statistics(unit,level,freq)
+                for field in ("mass","token_mass","centroid_norm","rms_radius"):
+                    arrays[f"{mode}_{field}_{i}"]=stats[field]
+                native_radii.append(float(np.sqrt(np.average(stats["rms_radius"]**2,weights=stats["mass"]))))
             for i,parent in enumerate(result["parents"]):
                 arrays[f"{mode}_parent_{i}"]=parent
             recurse[mode]=dict(level_count=len(result["levels"]),
                         blocks_by_level=[int(x.max())+1 for x in result["levels"]],
-                        steps=result["steps"],stop_reason=result["stop_reason"],
+                        steps=result["steps"],stop_reason=result["stop_reason"],native_rms_radius_by_level=native_radii,
                         nested_by_construction=True)
     np.savez(work/"partitions.npz",**arrays)
     return dict(direct=direct_meta,recursive=recurse,
@@ -271,7 +278,7 @@ def run_stage_c(stage_a,stage_b,output,*,stage_a_drive=None,stage_b_drive=None,i
                     sync.publish({"stage":name})
         def neighbors(x,k,dev=backend):
             return exact_knn(x,k,device=dev,threads=runtime["threads"],batch_size=runtime["query_batch_size"],
-                            memory_bytes=runtime["tile_budget_bytes"],seed=config.seed,
+                            memory_bytes=runtime["gpu_tile_budget_bytes"] if dev=="cuda" else runtime["tile_budget_bytes"],seed=config.seed,
                             parity_queries=config.parity_queries,min_recall=config.parity_min_recall,
                             atol=config.parity_atol)
         started=time.monotonic()
@@ -365,7 +372,7 @@ def run_stage_c(stage_a,stage_b,output,*,stage_a_drive=None,stage_b_drive=None,i
                             np.save(work/"unit.npy",unit,allow_pickle=False)
                         graphs={}
                         for k in config.graph_ks:
-                            affinity,heat,g=union_affinity(ii,dd,k,config.heat_bandwidth)
+                            affinity,heat,g=union_affinity(ii,dd,k,config.heat_bandwidth,config.neighbor_rule)
                             sparse.save_npz(work/f"affinity_k{k}.npz",affinity)
                             if heat is not None:
                                 sparse.save_npz(work/f"heat_k{k}.npz",heat)

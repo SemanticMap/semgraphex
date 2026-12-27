@@ -15,6 +15,7 @@ class HierarchyConfig:
     near_zero_rtol: float = 1e-6
     graph_ks: tuple[int,...] = (10,20,40)
     primary_graph_k: int = 20
+    neighbor_rule: str = "union"
     wishart_ks: tuple[int,...] = (2,3,4,5)
     primary_wishart_k: int = 3
     significance: float = .1
@@ -27,12 +28,12 @@ class HierarchyConfig:
     raw_ppmi: bool = False
     nsbm: bool = True
     nsbm_all_geometry: bool = False
-    restarts: int = 2
+    restarts: int = 3
     seed: int = 42
     match_ratio: float = 1.2
     min_shared: int = 10
     min_common_coverage: float = .8
-    max_ami_pairs: int = 5_000_000
+    max_ami_pairs: int = 500_000
     max_cards_per_level: int = 20
     parity_queries: int = 32
     parity_min_recall: float = .95
@@ -50,6 +51,8 @@ class HierarchyConfig:
             if (not grid or tuple(sorted(set(grid)))!=grid or primary not in grid
                     or any(type(k) is not int or k<1 for k in grid)):
                 raise ValueError("Require sorted positive unique k grid and configured primary")
+        if self.neighbor_rule not in ("union","mutual"):
+            raise ValueError("Invalid graph neighbor rule")
         if not self.recursive_modes or len(set(self.recursive_modes))!=len(self.recursive_modes) or not set(self.recursive_modes)<= {"weighted","unweighted"}:
             raise ValueError("Invalid recursive Wishart modes")
         for x in (self.min_cluster_size,self.min_cluster_mass,self.max_levels,self.restarts,
@@ -89,7 +92,7 @@ class HierarchyConfig:
         for k in ("variants","primary","graph_ks","wishart_ks","recursive_modes"):
             c[k]=[list(v) if isinstance(v,tuple) else v for v in c[k]]
         c.update(schema="vector-hierarchy-config-v1",metric="unit-vector Euclidean chord",
-                 graph="binary unordered union kNN; optional heat sensitivity",
+                 graph=f"binary unordered {self.neighbor_rule} kNN; optional heat sensitivity",
                  population="intersection of selected rank/alpha/beta reliability masks",
                  evidence="train-only exploratory; no null inference")
         return c

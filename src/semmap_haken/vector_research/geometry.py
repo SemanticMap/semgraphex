@@ -184,9 +184,11 @@ def exact_knn(features,k,*,device="cpu",threads=1,batch_size=256,
     return idx,dist,meta
 
 
-def union_affinity(indices,distances,k,heat_bandwidth=None):
+def union_affinity(indices,distances,k,heat_bandwidth=None,rule="union"):
     """One unordered edge per pair; symmetric CSR for subsequent dynamics."""
     n=len(indices)
+    if rule not in ("union","mutual"):
+        raise ValueError("Invalid neighbor rule")
     if not 1<=k<=indices.shape[1] or indices.shape!=distances.shape:
         raise ValueError("Invalid k graph arrays")
     src=np.repeat(np.arange(n,dtype=np.int64),k)
@@ -197,7 +199,7 @@ def union_affinity(indices,distances,k,heat_bandwidth=None):
     if arcs.nnz!=len(src):
         raise ValueError("Duplicate neighbors")
     mutual=int(arcs.multiply(arcs.T).nnz)
-    A=arcs.maximum(arcs.T).tocsr()
+    A=(arcs.maximum(arcs.T) if rule=="union" else arcs.minimum(arcs.T)).tocsr()
     A.sort_indices()
     deg=np.diff(A.indptr)
     indeg=np.bincount(dst,minlength=n)
@@ -211,14 +213,14 @@ def union_affinity(indices,distances,k,heat_bandwidth=None):
         if not np.all(values>0):
             raise ValueError("Heat affinity underflow; choose a different bandwidth")
         H=sparse.csr_matrix((values,(src,dst)),shape=(n,n))
-        heat=H.maximum(H.T).tocsr()
+        heat=(H.maximum(H.T) if rule=="union" else H.minimum(H.T)).tocsr()
     stats=dict(vertices=n,arcs=int(arcs.nnz),edges=int(A.nnz//2),
                reciprocity=float(mutual/arcs.nnz),components=int(comp),
                largest_component=int(counts.max()),isolates=int((deg==0).sum()),
                degree_quantiles=np.quantile(deg,[0,.25,.5,.75,.95,1]).tolist(),
                indegree_quantiles=np.quantile(indeg,[0,.25,.5,.75,.95,1]).tolist(),
                hubness_max=int(indeg.max()),density=float(A.nnz/(n*(n-1))),
-               heat_bandwidth=heat_bandwidth,graph="undirected binary union; no loops")
+               heat_bandwidth=heat_bandwidth,neighbor_rule=rule,graph=f"undirected binary {rule}; no loops")
     return A,heat,stats
 
 

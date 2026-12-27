@@ -33,6 +33,7 @@ def main(argv=None):
     p.add_argument("--near-zero-rtol",type=float,default=1e-6)
     p.add_argument("--graph-ks",type=int,nargs="+",default=(10,20,40))
     p.add_argument("--primary-graph-k",type=int,default=20)
+    p.add_argument("--neighbor-rule",choices=("union","mutual"),default="union")
     p.add_argument("--wishart-ks",type=int,nargs="+",default=(2,3,4,5))
     p.add_argument("--primary-wishart-k",type=int,default=3)
     p.add_argument("--significance",type=float,default=.1)
@@ -43,14 +44,14 @@ def main(argv=None):
     p.add_argument("--raw-ppmi",action="store_true")
     p.add_argument("--no-nsbm",action="store_true")
     p.add_argument("--nsbm-all-geometry",action="store_true")
-    p.add_argument("--restarts",type=int,default=2)
+    p.add_argument("--restarts",type=int,default=3)
     p.add_argument("--seed",type=int,default=42)
     p.add_argument("--match-ratio",type=float,default=1.2)
     p.add_argument("--max-ami-pairs",type=int,default=500_000)
     p.add_argument("--max-cards-per-level",type=int,default=20)
     p.add_argument("--device",choices=("auto","cpu","cuda"),default="auto")
     p.add_argument("--threads",default="auto")
-    p.add_argument("--batch-size",type=int,default=256)
+    p.add_argument("--batch-size",type=int,default=1024)
     p.add_argument("--sbm-workers",default="auto")
     p.add_argument("--graph-tool-command-json")
     p.add_argument("--fit-timeout",type=int,default=0)
@@ -69,7 +70,7 @@ def main(argv=None):
             variants += [(.75,d,.5) for d in (10,25,50,200,300)]+[(.75,100,x) for x in (0.,1.)]
         variants=tuple(dict.fromkeys(variants))
         c=HierarchyConfig(variants=variants,primary=a.primary,near_zero_rtol=a.near_zero_rtol,
-            graph_ks=tuple(sorted(set(a.graph_ks))),primary_graph_k=a.primary_graph_k,
+            graph_ks=tuple(sorted(set(a.graph_ks))),primary_graph_k=a.primary_graph_k,neighbor_rule=a.neighbor_rule,
             wishart_ks=tuple(sorted(set(a.wishart_ks))),primary_wishart_k=a.primary_wishart_k,
             significance=a.significance,min_cluster_size=a.min_cluster_size,min_cluster_mass=a.min_cluster_mass,
             max_levels=a.max_levels,heat_bandwidth=a.heat_bandwidth,raw_ppmi=a.raw_ppmi,nsbm=not a.no_nsbm,
@@ -85,7 +86,7 @@ def main(argv=None):
             max_sparse_work=a.max_sparse_work,resume=a.resume)
     summary={k:report[k] for k in ("data_status","evidence_status","backend","wall_seconds","population","text_graph")}
     summary["wishart"]={key:dict(direct=[{k:m[k] for k in ("k","clusters","noise","clustered")} for m in v["direct"]],
-        recursive={mode:dict(blocks_by_level=m["blocks_by_level"],stop_reason=m["stop_reason"])
+        recursive={mode:dict(blocks_by_level=m["blocks_by_level"],native_rms_radius_by_level=m["native_rms_radius_by_level"],stop_reason=m["stop_reason"])
                    for mode,m in v["recursive"].items()}) for key,v in report["wishart"].items()}
     summary["sbm"]={key:dict(delta_mdl_bits=v["delta_mdl_bits"],delta_mdl_bits_per_edge=v["delta_mdl_bits_per_edge"],
         flat_blocks=v["flat_best"]["blocks_by_level"],nested_blocks=v["nested_best"]["blocks_by_level"],
