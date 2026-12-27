@@ -32,15 +32,18 @@ def _disjoint(a,b):
 def estimate_resources(shape,nnz,forward_nnz,config):
     m,n=shape
     width=min(config.rank_max+config.oversampling,m,n)
-    # Includes exact integer C/X validation, sparse float64 audit copies,
-    # QR workspace, factor matrices and primary export. Estimates are guards,
-    # not measured peaks. Leave additional headroom for libraries.
-    cpu=max(64*(nnz+forward_nnz), 96*nnz+80*(m+n)*width)+128*2**20
-    gpu=40*nnz+32*(m+n)*width+256*2**20
-    # one sparse PPMI, factors and four primary vector matrices per beta
-    disk=len(config.betas)*(20*nnz+8*(m+n)*(config.rank_max+2*config.primary_rank))+128*2**20
+    scalar=np.dtype(config.dtype).itemsize
+    # Include retained X, CSR/transpose float64 audit copies, QR workspaces,
+    # bounded residual workers and geometry feature-Grams. Never assume that
+    # float64 GPU factors occupy the same memory as float32 ones.
+    geometry_sample=min(config.audit_sample,m)
+    geometry=8*(4*geometry_sample*width+4*width*width+3*64*geometry_sample)
+    cpu=max(64*(nnz+forward_nnz),96*nnz+(12*scalar+32)*(m+n)*width)+640*2**20+geometry
+    gpu=2*(scalar+8)*nnz+8*scalar*(m+n)*width+256*2**20
+    disk=len(config.betas)*(20*nnz+2*scalar*(m+n)*(config.rank_max+2*config.primary_rank))+128*2**20
     return dict(estimated_cpu_bytes=int(cpu),estimated_gpu_bytes=int(gpu),
-                estimated_disk_bytes=int(disk),sketch_width=int(width))
+                estimated_disk_bytes=int(disk),sketch_width=int(width),
+                numerical_itemsize=int(scalar))
 
 
 def runtime_plan(shape,nnz,forward_nnz,config,threads,device,frozen_backend=None):
@@ -101,19 +104,26 @@ def _rss_peak_bytes():
 
 def _submatrix_reference(M,config,backend,threads):
     """Independent exact reference on a small training-derived submatrix."""
-    # High-support rows and columns selected deterministically from TRAIN.
     row_n=np.diff(M.indptr)
     col_n=np.bincount(M.indices,minlength=M.shape[1])
     rows=np.argsort(-row_n,kind="stable")[:min(128,M.shape[0])]
     cols=np.argsort(-col_n,kind="stable")[:min(128,M.shape[1])]
-    tiny=M[rows][:,cols].tocsr()
+    row_slice=M[rows]
+    tiny=row_slice[:,cols].tocsr()
+    selection="global_degree"
+    if not tiny.nnz and M.nnz:
+        # High-degree rows and high-degree columns can lie in disjoint
+        # bipartite rectangles. An empty intersection is not a failed SVD.
+        local_n=np.bincount(row_slice.indices,minlength=M.shape[1])
+        cols=np.argsort(-local_n,kind="stable")[:min(128,M.shape[1])]
+        tiny=row_slice[:,cols].tocsr()
+        selection="selected_row_support_fallback"
     if not tiny.nnz:
         raise ValueError("Training reference submatrix is empty")
     ref=np.linalg.svd(tiny.toarray().astype(np.float64),compute_uv=False)
     k=min(16,int(np.sum(ref>ref[0]*config.rank_rtol)))
     if k<1:
         raise ValueError("No reference singular values")
-    # Full sketch on the tiny reference removes randomized truncation error.
     U,s,Vt=cpu_randomized(tiny,k,max(tiny.shape),0,config.seed,threads)
     cpu_err=float(np.linalg.norm(s.astype(np.float64)-ref[:k])/np.linalg.norm(ref[:k]))
     cuda_err=None
@@ -123,7 +133,7 @@ def _submatrix_reference(M,config,backend,threads):
     tol=1e-4 if config.dtype=="float32" else 1e-9
     if cpu_err>tol or (cuda_err is not None and cuda_err>tol):
         raise ValueError("Training submatrix numerical reference failed")
-    return dict(shape=list(tiny.shape),nnz=int(tiny.nnz),rank=k,
+    return dict(shape=list(tiny.shape),nnz=int(tiny.nnz),rank=k,selection=selection,
                 cpu_relative_singular_error=cpu_err,cuda_relative_singular_error=cuda_err,
                 tolerance=tol,scope="small exact CPU reference, not full-matrix CPU/CUDA equivalence")
 
@@ -295,6 +305,31 @@ def run_stage_b(stage_a,output,*,stage_a_drive=None,input_cache=None,drive_run_d
                         meta.update(p_audit)
                 print(f"[PPMI {beta}] nnz={M.nnz:,}; zero rows={p_audit['zero_rows']}",flush=True)
                 checkpoint("ppmi",key)
+                if not M.nnz:
+                    # No mathematical signal is distinct from a failed fit.
+                    # Publish explicit skipped artifacts so a completed or
+                    # interrupted run remains verifiable and resumable.
+                    factor=dict(numerical_pass=False,skipped=True,rank=0,reason="no_positive_ppmi")
+                    e_audit=dict(primary_available=False,reason="no_positive_ppmi",valid_words=0)
+                    grid=dict(variants=[dict(rank=d,alpha=alpha,available=False,reason="no_positive_ppmi")
+                                        for d in config.ranks for alpha in config.alphas])
+                    for name,metadata,filename,payload in (
+                            ("factors",factor,"skip.json",factor),
+                            ("embeddings",e_audit,"grid_audit.json",grid)):
+                        target,sid=stage(name,key)
+                        if target.exists():
+                            if verify_stage(target,sid)["metadata"]!=metadata:
+                                raise ValueError("Empty-PPMI stage metadata mismatch")
+                        else:
+                            with stage_directory(target,sid) as (work,meta):
+                                write_json(work/filename,payload)
+                                meta.update(metadata)
+                        checkpoint(name,key)
+                    result[key]=dict(beta=beta,ppmi=p_audit,factor_audit=factor,
+                                     primary_embedding=e_audit,ranks_energy_fraction={},
+                                     available_ranks=[],grid_audit=grid["variants"])
+                    del M,row_ok,col_ok
+                    continue
                 target,sid=stage("factors",key)
                 if target.exists():
                     factor=verify_stage(target,sid)["metadata"]
@@ -346,11 +381,13 @@ def run_stage_b(stage_a,output,*,stage_a_drive=None,input_cache=None,drive_run_d
                                  ranks_energy_fraction=ranks_energy,available_ranks=[d for d in config.ranks if d<=len(s)],
                                  grid_audit=grid["variants"])
                 del U,s,Vt,row_ok,col_ok
-            # Recheck source files consumed by this run, not all token shards.
             if verify_a_projection(root)!=source:
                 raise ValueError("Stage A source changed during Stage B")
-            status="prepared" if all(v["primary_embedding"]["primary_available"] and
-                v["primary_embedding"]["valid_words"]>1 for v in result.values()) else "rank_or_coverage_insufficient"
+            if all(v["ppmi"]["nnz"]==0 for v in result.values()):
+                status="no_positive_ppmi"
+            else:
+                status="prepared" if all(v["primary_embedding"]["primary_available"] and
+                    v["primary_embedding"]["valid_words"]>1 for v in result.values()) else "rank_or_coverage_insufficient"
             report=dict(schema="vector-stage-b-report-v1",identity=identity,
                         stage_a_identity=source["stage_a_identity"],matrix_shape=[n,n],
                         backend=backend,source_verification_scope=source["verification_scope"],

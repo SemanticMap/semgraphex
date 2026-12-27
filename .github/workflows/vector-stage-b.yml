@@ -18,6 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
+      fail-fast: false
       matrix:
         python-version: ['3.12', '3.13']
     env:
@@ -39,4 +40,4 @@ jobs:
           exit 1
       - run: python -c 'import duckdb, conceptnet_local'
       - run: python -m compileall -q src/semmap_haken/vector_research
-      - run: python -m pytest -q tests/test_vector_svd.py tests/test_vector_stage_b.py tests/test_vector_corpus.py tests/test_vector_counts.py tests/test_vector_stage_a.py
+      - run: python -m pytest -q tests/test_vector_svd.py tests/test_vector_stage_b.py tests/test_vector_corpus.py tests/test_vector_counts.py tests/test_vector_stage_a.py tests/test_vector_review.py tests/test_vector_review_integration.py
