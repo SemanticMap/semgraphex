@@ -100,7 +100,7 @@ def frobenius_squared(M, block=1_000_000):
     total = 0.
     for i in range(0, M.nnz, block):
         x = M.data[i:i + block].astype(np.float64, copy=False)
-        total += float(x @ x)
+        total += float(np.einsum("i,i->", x, x))
     return total
 
 
@@ -145,7 +145,7 @@ def _ieee_matmul(torch):
             torch.set_float32_matmul_precision(old)
 
 
-def cuda_randomized(M, rank, oversampling, n_iter, seed):
+def cuda_randomized(M, rank, oversampling, n_iter, seed, *, rank_rtol=None, audit_policy=None):
     import torch
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA SVD requested but no accelerator is available")
@@ -190,6 +190,24 @@ def cuda_randomized(M, rank, oversampling, n_iter, seed):
         U = Q @ u[:, :rank]
         Vt = vh[:rank, :] @ Z.T
         s = s[:rank]
+        # Release range-finder workspace before allocating FP64 audit buffers.
+        del Q, Z, R, u, vh
+        mark()
+        resident = None
+        audit_selection = None
+        audit_wall = 0.
+        if rank_rtol is not None:
+            if not bool(torch.isfinite(s).all()) or float(s[0]) <= 0:
+                raise ValueError("No positive finite singular spectrum")
+            keep = int((s > s[0]*rank_rtol).sum().item())
+            if not keep:
+                raise ValueError("All singular values were numerically discarded")
+            U, s, Vt = U[:, :keep], s[:keep], Vt[:keep, :]
+        if audit_policy is not None:
+            started_audit = time.monotonic()
+            resident, audit_selection = _resident_audit(
+                torch, M, A, AT, U, s, Vt, audit_policy)
+            audit_wall = time.monotonic()-started_audit
         mark()
         result = (U.cpu().numpy(), s.cpu().numpy(), Vt.cpu().numpy())
         mark()
@@ -200,7 +218,9 @@ def cuda_randomized(M, rank, oversampling, n_iter, seed):
                      peak_vram_allocated_bytes=int(torch.cuda.max_memory_allocated()),
                      peak_vram_reserved_bytes=int(torch.cuda.max_memory_reserved()),
                      gpu_stream_phase_seconds={name: phases[i].elapsed_time(phases[i+1]) / 1000.
-                         for i, name in enumerate(("upload", "range_finder", "reduced_svd", "export"))})
+                         for i, name in enumerate(("upload", "range_finder", "reduced_svd", "resident_audit", "export"))},
+                     resident_audit_wall_seconds=audit_wall,
+                     audit_selection=audit_selection, _resident_audit=resident)
     return _canonicalize(*result), stats
 
 
@@ -277,6 +297,18 @@ def factor_audit(M, U, s, Vt, threads=1, block=64, workspace_bytes=512*2**20):
     cross = math.fsum(p[0] for p in parts)
     l = np.concatenate([p[1] for p in parts])
     r = np.concatenate([p[2] for p in parts])
+    return _audit_metrics(s64, gu, gv, norm2, cross, l, r,
+                          dict(audit_backend="cpu_float64_parallel_csr",
+                               residual_workers=workers, residual_block=block,
+                               residual_workspace_budget_bytes=workspace_bytes))
+
+
+def _audit_metrics(s64, gu, gv, norm2, cross, l, r, runtime):
+    """Common FP64 diagnostics for either device; no dense reconstruction."""
+    k=len(s64)
+    power=float(s64 @ s64)
+    if not math.isfinite(norm2) or norm2<=0 or not math.isfinite(power) or power<=0:
+        raise ValueError("Invalid audit matrix/singular norm")
     per_left = np.sqrt(l) / s64
     per_right = np.sqrt(r) / s64
     approximation2 = float(np.sum((s64[:, None] * s64[None, :]) * gu * gv))
@@ -293,42 +325,199 @@ def factor_audit(M, U, s, Vt, threads=1, block=64, workspace_bytes=512*2**20):
                   relative_reconstruction_error=math.sqrt(max(0., error2)/norm2),
                   estimated_stable_rank=norm2/(s64[0]**2),
                   retained_spectrum_effective_rank=float(np.exp(-np.sum(mass*np.log(mass)))),
-                  audit_backend="cpu_float64_parallel_csr", residual_workers=workers,
-                  residual_block=block, residual_workspace_budget_bytes=workspace_bytes)
+                  **runtime)
     scalars = [v for v in result.values() if isinstance(v, (int, float))]
     if not all(math.isfinite(v) for v in scalars) or not np.isfinite(per_left).all() or not np.isfinite(per_right).all():
         raise ValueError("Nonfinite numerical audit; gate cannot pass")
     return result
 
 
-def fit_svd(M, config: SVDConfig, backend, threads=1):
-    if not sparse.isspmatrix_csr(M) or not M.nnz or M.dtype != np.dtype(config.dtype):
+def _sample_mode_ids(k, limit=8):
+    return np.unique(np.linspace(0,k-1,min(k,limit),dtype=np.int64))
+
+
+def _cpu_mode_residuals(M,U,s,Vt):
+    """Independent FP64 sparse products for a small subset of actual modes."""
+    Md=sparse.csr_matrix(M,dtype=np.float64)
+    MT=Md.T.tocsr()
+    u=np.ascontiguousarray(U,dtype=np.float64)
+    v=np.ascontiguousarray(Vt.T,dtype=np.float64)
+    sig=np.asarray(s,dtype=np.float64)
+    mv=Md@v-u*sig
+    mtu=MT@u-v*sig
+    return (np.sqrt(np.einsum("ij,ij->j",mv,mv))/sig,
+            np.sqrt(np.einsum("ij,ij->j",mtu,mtu))/sig)
+
+
+def _assert_residual_parity(cpu, gpu):
+    # Absolute tolerance handles nearly zero residuals; FP64 accumulation on
+    # identical exported factors must not materially change the gate.
+    if not all(np.isfinite(x).all() for x in (*cpu,*gpu)):
+        raise ValueError("Nonfinite CPU/CUDA audit sample")
+    if not all(np.allclose(x,y,rtol=2e-6,atol=1e-8) for x,y in zip(cpu,gpu)):
+        raise ValueError("Independent CPU/CUDA FP64 residual sample mismatch")
+    return float(max(np.max(np.abs(x-y)) for x,y in zip(cpu,gpu)))
+
+
+def _cuda_residual_blocks(torch,A,AT,U,s,Vt,block=64):
+    left=[];right=[];cross=[]
+    for start in range(0,len(s),block):
+        end=min(start+block,len(s))
+        u=U[:,start:end].contiguous()
+        v=Vt[start:end].T.contiguous()
+        sig=s[start:end]
+        mv=torch.sparse.mm(A,v)
+        mtu=torch.sparse.mm(AT,u)
+        cross.append(torch.sum(sig*torch.sum(u*mv,dim=0)))
+        mv.sub_(u*sig)
+        mtu.sub_(v*sig)
+        left.append(torch.sum(mv.square(),dim=0))
+        right.append(torch.sum(mtu.square(),dim=0))
+    return torch.cat(left),torch.cat(right),torch.stack(cross).sum()
+
+
+def _resident_audit(torch,M,A,AT,U,s,Vt,policy):
+    """Audit while CSR and factors remain resident on the sole CUDA owner.
+
+    Auto compares wall time for the same selected modes (including FP64
+    preparation and sample transfer). It is a conservative calibration, not
+    a measured full-run speedup. FP64 discrepancy is never a fallback reason.
+    """
+    if policy not in ("cpu","cuda","auto"):
+        raise ValueError("Invalid residual audit policy")
+    selection=dict(requested=policy,selected="cpu",sample_modes=[])
+    if policy=="cpu":
+        selection["reason"]="explicit CPU audit"
+        return None,selection
+    ids=_sample_mode_ids(len(s),limit=16)
+    selection["sample_modes"]=ids.tolist()
+    try:
+        torch.cuda.synchronize()
+        started=time.monotonic()
+        ad=A.to(dtype=torch.float64)
+        at=AT.to(dtype=torch.float64)
+        ud=U.to(dtype=torch.float64)
+        sd=s.to(dtype=torch.float64)
+        vd=Vt.to(dtype=torch.float64)
+        if policy=="auto":
+            ix=torch.as_tensor(ids,device=s.device,dtype=torch.long)
+            us=ud.index_select(1,ix)
+            ss=sd.index_select(0,ix)
+            vs=vd.index_select(0,ix)
+            l,r,_=_cuda_residual_blocks(torch,ad,at,us,ss,vs)
+            gpu_sample=((l.sqrt()/ss).cpu().numpy(),(r.sqrt()/ss).cpu().numpy())
+            # Copy only sampled thin factors, not the full factorization.
+            host=(us.cpu().numpy(),ss.cpu().numpy(),vs.cpu().numpy())
+            torch.cuda.synchronize()
+            gpu_seconds=time.monotonic()-started
+            t=time.monotonic()
+            cpu_sample=_cpu_mode_residuals(M,*host)
+            cpu_seconds=time.monotonic()-t
+            selection.update(gpu_sample_seconds=gpu_seconds,cpu_sample_seconds=cpu_seconds,
+                             sample_max_abs_difference=_assert_residual_parity(cpu_sample,gpu_sample),
+                             decision_rule="CUDA if measured sample wall time < CPU; includes preparation")
+            del us,ss,vs,host,l,r
+            if gpu_seconds>=cpu_seconds:
+                selection["reason"]="measured sample favors CPU"
+                return None,selection
+        # Same exact (up to FP64 rounding) audit as the CPU reference.
+        # Gram matrices are k x k, not vocabulary-square.
+        l,r,cross=_cuda_residual_blocks(torch,ad,at,ud,sd,vd)
+        gu=ud.T@ud
+        gv=vd@vd.T
+        norm2=0.
+        # Bounded norm accumulation on device; no dense A or A^T A.
+        vals=ad.values()
+        norm=torch.zeros((),dtype=torch.float64,device=s.device)
+        for start in range(0,vals.numel(),1_000_000):
+            norm=norm+torch.sum(vals[start:start+1_000_000].square())
+        norm2=float(norm.item())
+        audit=_audit_metrics(sd.cpu().numpy(),gu.cpu().numpy(),gv.cpu().numpy(),
+                            norm2,float(cross.item()),l.cpu().numpy(),r.cpu().numpy(),
+                            dict(audit_backend="cuda_float64_resident_csr",
+                                 residual_workers=1,residual_block=64))
+        torch.cuda.synchronize()
+        selection["selected"]="cuda"
+        selection["reason"]="explicit CUDA audit" if policy=="cuda" else "measured sample favors CUDA"
+        return audit,selection
+    except (RuntimeError,NotImplementedError) as exc:
+        # Unsupported sparse FP64 kernels or a memory error may select CPU
+        # in auto mode. Numerical disagreements above are ValueError and
+        # intentionally fail closed. Explicit CUDA never silently falls back.
+        if policy=="cuda":
+            raise
+        selection["reason"]=f"CUDA FP64 audit unavailable: {type(exc).__name__}: {exc}"
+        return None,selection
+
+
+def compute_svd(M,config:SVDConfig,backend,threads=1,audit_policy="auto"):
+    """CUDA owner returns only host factors and resident audit metadata."""
+    if not sparse.isspmatrix_csr(M) or not M.nnz or M.dtype!=np.dtype(config.dtype):
         raise ValueError("SVD requires positive-signal PPMI in configured CSR dtype")
-    rank = min(config.rank_max, *M.shape)
-    started = time.monotonic()
-    if backend == "cuda":
-        (U, s, Vt), runtime = cuda_randomized(M, rank, config.oversampling, config.n_iter, config.seed)
-    elif backend == "cpu":
-        U, s, Vt = cpu_randomized(M, rank, config.oversampling, config.n_iter, config.seed, threads)
-        runtime = dict(device="cpu", algorithm="sklearn_randomized_svd_qr", threads=int(threads))
+    rank=min(config.rank_max,*M.shape)
+    started=time.monotonic()
+    if backend=="cuda":
+        (U,s,Vt),runtime=cuda_randomized(M,rank,config.oversampling,config.n_iter,config.seed,
+                                       rank_rtol=config.rank_rtol,audit_policy=audit_policy)
+    elif backend=="cpu":
+        if audit_policy=="cuda":
+            raise ValueError("CUDA resident audit requires CUDA factorization")
+        U,s,Vt=cpu_randomized(M,rank,config.oversampling,config.n_iter,config.seed,threads)
+        runtime=dict(device="cpu",algorithm="sklearn_randomized_svd_qr",threads=int(threads),
+                     audit_selection=dict(requested=audit_policy,selected="cpu",reason="CPU solver"))
     else:
         raise ValueError("Unknown frozen SVD backend")
-    fit_seconds = time.monotonic()-started
-    if not np.isfinite(s).all() or s[0] <= 0:
+    fit_wall=time.monotonic()-started
+    if not np.isfinite(s).all() or not len(s) or s[0]<=0:
         raise ValueError("No positive finite singular spectrum")
-    good = s > s[0]*config.rank_rtol
-    U, s, Vt = U[:, good], s[good], Vt[good, :]
+    good=s>s[0]*config.rank_rtol
+    U,s,Vt=U[:,good],s[good],Vt[good,:]
     if not len(s):
         raise ValueError("All singular values were numerically discarded")
-    audit_started = time.monotonic()
-    a = factor_audit(M, U, s, Vt, threads)
-    a.update(runtime, requested_rank=config.rank_max, computed_rank=rank,
-             discarded_numerical_modes=int(rank-len(s)), rank_rtol=config.rank_rtol,
-             fit_seconds=fit_seconds, audit_seconds=time.monotonic()-audit_started)
-    a["numerical_pass"] = bool(max(a["orthogonality_u"], a["orthogonality_v"]) <= config.orthogonality_tol
-                               and max(a["left_residual"], a["right_residual"]) <= config.residual_tol
-                               and a["max_mode_residual"] <= config.mode_residual_tol)
-    return U, s, Vt, a
+    # CUDA already truncated to this exact prefix before resident audit.
+    resident=runtime.get("_resident_audit")
+    if resident is not None and resident["rank"]!=len(s):
+        raise ValueError("Resident audit and exported rank differ")
+    runtime.update(requested_rank=config.rank_max,computed_rank=rank,
+                   discarded_numerical_modes=int(rank-len(s)),rank_rtol=config.rank_rtol,
+                   fit_seconds=max(0.,fit_wall-runtime.get("resident_audit_wall_seconds",0.)),
+                   fit_and_resident_audit_seconds=fit_wall)
+    return U,s,Vt,runtime
+
+
+def finish_svd(M,U,s,Vt,runtime,config:SVDConfig,threads=1):
+    """CPU worker finishes audit; no CUDA operations or tensors cross threads."""
+    runtime=dict(runtime)
+    resident=runtime.pop("_resident_audit",None)
+    started=time.monotonic()
+    if resident is None:
+        audit=factor_audit(M,U,s,Vt,threads)
+        if runtime.get("audit_selection") is None:
+            runtime["audit_selection"]=dict(selected="cpu")
+        runtime["audit_selection"]["selected"]="cpu"
+    else:
+        audit=dict(resident)
+        ids=_sample_mode_ids(len(s))
+        cpu=_cpu_mode_residuals(M,U[:,ids],s[ids],Vt[ids])
+        gpu=(np.asarray(audit["per_mode_left_residual"])[ids],
+             np.asarray(audit["per_mode_right_residual"])[ids])
+        audit["independent_cpu_sample"]=dict(mode_ids=ids.tolist(),
+            max_abs_difference=_assert_residual_parity(cpu,gpu),
+            rtol=2e-6,atol=1e-8,
+            scope="actual exported factors; full sparse matrix on sampled modes")
+    cpu_seconds=time.monotonic()-started
+    audit.update(runtime,cpu_audit_seconds=cpu_seconds,
+                 audit_seconds=cpu_seconds+runtime.get("resident_audit_wall_seconds",0.))
+    audit["numerical_pass"]=bool(max(audit["orthogonality_u"],audit["orthogonality_v"])<=config.orthogonality_tol
+                             and max(audit["left_residual"],audit["right_residual"])<=config.residual_tol
+                             and audit["max_mode_residual"]<=config.mode_residual_tol)
+    return U,s,Vt,audit
+
+
+def fit_svd(M,config:SVDConfig,backend,threads=1,audit_policy="auto"):
+    """Compatibility wrapper for sequential callers."""
+    U,s,Vt,runtime=compute_svd(M,config,backend,threads,audit_policy)
+    return finish_svd(M,U,s,Vt,runtime,config,threads)
 
 
 def export_embedding(U, s, Vt, rank, alpha, row_supported, col_supported):
