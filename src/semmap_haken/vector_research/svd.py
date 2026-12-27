@@ -441,10 +441,14 @@ def _resident_audit(torch,M,A,AT,U,s,Vt,policy):
         selection["reason"]="explicit CUDA audit" if policy=="cuda" else "measured sample favors CUDA"
         return audit,selection
     except (RuntimeError,NotImplementedError) as exc:
-        # Unsupported sparse FP64 kernels or a memory error may select CPU
-        # in auto mode. Numerical disagreements above are ValueError and
-        # intentionally fail closed. Explicit CUDA never silently falls back.
-        if policy=="cuda":
+        # Only known resource/unsupported-kernel failures may select CPU.
+        # Unknown CUDA failures (e.g. illegal address/device assertion) and
+        # numerical disagreements fail closed; do not keep a poisoned context.
+        message=str(exc).lower()
+        recoverable=(isinstance(exc,(torch.cuda.OutOfMemoryError,NotImplementedError))
+                     or any(x in message for x in ("out of memory","not supported",
+                        "not implemented","unsupported","cusparse_status_alloc_failed")))
+        if policy=="cuda" or not recoverable:
             raise
         selection["reason"]=f"CUDA FP64 audit unavailable: {type(exc).__name__}: {exc}"
         return None,selection
