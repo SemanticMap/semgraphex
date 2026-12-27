@@ -47,6 +47,7 @@ def wishart_cluster(
     min_cluster_size: int = 2,
     sample_weights: np.ndarray | None = None,
     min_cluster_mass: float | None = None,
+    weighted_density_order: bool = False,
 ) -> WishartClustering:
     """Cluster observations using a k-NN Wishart density-mode sweep.
 
@@ -86,7 +87,9 @@ def wishart_cluster(
     kth = distances[:, -1]
     eps = np.finfo(np.float64).eps
     density = np.log(weights) - np.log(np.maximum(kth, eps))
-    order = np.lexsort((np.arange(n, dtype=np.int64), kth))
+    # Legacy callers retain the radius order. The mass-weighted vector
+    # coarsening pilot explicitly opts into the actual log-density order.
+    order = np.lexsort((np.arange(n, dtype=np.int64), -density if weighted_density_order else kth))
 
     labels = np.full(n, UNASSIGNED, dtype=np.int64)
     processed = np.zeros(n, dtype=bool)
@@ -168,35 +171,22 @@ def wishart_cluster(
                     merge_clusters(active, point)
         processed[point] = True
 
-    # Tiny or low-mass modes do not constitute compression-figure families.
-    final_sizes: dict[int, int] = {}
-    final_masses: dict[int, float] = {}
-    for cid in sorted(set(int(x) for x in labels if x >= 0)):
-        mask = labels == cid
-        size = int(np.sum(mask))
-        mass = float(weights[mask].sum())
-        if size < min_cluster_size or (
-            min_cluster_mass is not None and mass < min_cluster_mass
-        ):
-            labels[mask] = NOISE
-        else:
-            final_sizes[cid] = size
-            final_masses[cid] = mass
-
-    # Normalize surviving labels for stable artifact comparison.
-    remap = {old: new for new, old in enumerate(sorted(final_sizes))}
-    normalized = np.array(
-        [remap.get(int(label), NOISE) for label in labels],
-        dtype=np.int64,
-    )
-    normalized_peaks = {remap[cid]: float(peaks[cid]) for cid in remap}
-    normalized_sizes = {
-        remap[cid]: int(np.sum(normalized == remap[cid])) for cid in remap
-    }
-    normalized_masses = {
-        remap[cid]: float(final_masses[cid]) for cid in remap
-    }
-    normalized_completed = tuple(sorted(remap[cid] for cid in completed if cid in remap))
+    # Linear-time finalization: avoid scanning every vertex for every mode.
+    active = labels >= 0
+    size = np.bincount(labels[active], minlength=next_cluster)
+    mass = np.bincount(labels[active], weights=weights[active], minlength=next_cluster)
+    keep = size >= min_cluster_size
+    if min_cluster_mass is not None:
+        keep &= mass >= min_cluster_mass
+    surviving = np.flatnonzero(keep)
+    mapping = np.full(next_cluster, NOISE, dtype=np.int64)
+    mapping[surviving] = np.arange(len(surviving))
+    normalized = np.full(n, NOISE, dtype=np.int64)
+    normalized[active] = mapping[labels[active]]
+    normalized_peaks = {i: float(peaks[int(cid)]) for i, cid in enumerate(surviving)}
+    normalized_sizes = {i: int(size[cid]) for i, cid in enumerate(surviving)}
+    normalized_masses = {i: float(mass[cid]) for i, cid in enumerate(surviving)}
+    normalized_completed = tuple(sorted(int(mapping[cid]) for cid in completed if mapping[cid] >= 0))
     return WishartClustering(
         labels=normalized,
         kth_radius=kth,
