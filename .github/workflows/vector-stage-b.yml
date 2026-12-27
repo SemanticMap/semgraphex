@@ -1,0 +1,43 @@
+name: Vector Stage B
+on:
+  push:
+    branches: [feature/vector-ppmi-svd]
+  pull_request:
+    paths:
+      - 'src/semmap_haken/vector_research/**'
+      - 'tests/test_vector_*.py'
+      - 'notebooks/25_vector_ppmi_svd_colab.ipynb'
+      - '.github/workflows/vector-stage-b.yml'
+permissions:
+  contents: read
+concurrency:
+  group: vector-stage-b-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  cpu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.12', '3.13']
+    env:
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: python -m pip install -e '.[text,dev]'
+      - name: Fetch required stopword fixture data with bounded retries
+        run: |
+          for i in 1 2 3; do
+            python -c "import nltk; assert nltk.download('stopwords',quiet=True,raise_on_error=True)" && exit 0
+            sleep 3
+          done
+          exit 1
+      - run: python -c 'import duckdb, conceptnet_local'
+      - run: python -m compileall -q src/semmap_haken/vector_research
+      - run: python -m pytest -q tests/test_vector_svd.py tests/test_vector_stage_b.py tests/test_vector_corpus.py tests/test_vector_counts.py tests/test_vector_stage_a.py tests/test_vector_review.py tests/test_vector_review_integration.py tests/test_vector_pipeline.py tests/test_vector_pipeline_integration.py
