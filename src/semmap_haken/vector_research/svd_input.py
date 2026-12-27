@@ -93,7 +93,9 @@ def prepare_a_input(local, drive, cache):
         if name != path.as_posix() or (len(path.parts)>1 and
                 (len(path.parts)!=2 or path.parts[0] not in STAGES)):
             raise ValueError("Unsafe Stage A projection path")
-    target = cache / entries["manifest.json"]["sha256"]
+    digest=entries["manifest.json"]["sha256"]
+    sync._blob(digest)  # validate content address before constructing local path
+    target = cache / digest
     cache.mkdir(parents=True,exist_ok=True)
     with local_writer(target):
         if target.exists():
@@ -168,13 +170,26 @@ def load_stage_a(root, info):
             raise ValueError("Stage A margin mismatch")
     if int(np.count_nonzero(rows==0))!=ma["zero_rows"]:
         raise ValueError("Stage A zero row count mismatch")
+    contract,_,_=_root_contract(root)
     with duckdb.connect() as db:
         v=str(root/"vocabulary/vocabulary.parquet")
         ids=db.execute("""SELECT matrix_id,term_id,train_count FROM read_parquet(?)
                     WHERE eligible ORDER BY matrix_id""",[v]).fetchall()
         total, tokens = db.execute("SELECT count(*),sum(train_count) FROM read_parquet(?)",[v]).fetchone()
+        split_path=str(root/"corpus/splits.parquet")
         splits=db.execute("""SELECT split,count(*),sum(word_count) FROM read_parquet(?)
-                     GROUP BY split""",[str(root/"corpus/splits.parquet")]).fetchall()
+                     GROUP BY split""",[split_path]).fetchall()
+        exact_splits=db.execute("""SELECT document_key,group_id,split,word_count
+                    FROM read_parquet(?) ORDER BY document_key""",[split_path]).fetchall()
+    expected_splits=sorted((d["document_key"],d["group_id"],d["split"],d["word_count"])
+                           for d in contract["splits"])
+    if exact_splits!=expected_splits:
+        raise ValueError("Stage A frozen split differs from split table")
+    groups={}
+    for _,g,s,_ in exact_splits:
+        groups.setdefault(g,set()).add(s)
+    if any(len(x)!=1 for x in groups.values()):
+        raise ValueError("Stage A document group leakage")
     if (len(ids)!=n or any(r[0]!=i for i,r in enumerate(ids))
             or len({r[1] for r in ids})!=n or any(r[2]<a["vocabulary"]["min_count"] for r in ids)
             or total!=a["vocabulary"]["types"] or tokens!=a["vocabulary"]["train_tokens"]):
